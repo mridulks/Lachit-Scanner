@@ -15,7 +15,9 @@ import '../export/export_screen.dart';
 import '../scanner/scanner_screen.dart';
 
 enum _MenuAction {
-  toggleTheme,
+  systemTheme,
+  lightTheme,
+  darkTheme,
   tips,
   versionInfo,
   developerInfo,
@@ -225,9 +227,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         await Share.shareXFiles(
           files,
           text: 'Selected scans',
-          sharePositionOrigin: box == null
-              ? null
-              : box.localToGlobal(Offset.zero) & box.size,
+          sharePositionOrigin:
+              box == null ? null : box.localToGlobal(Offset.zero) & box.size,
         );
       }
     } catch (e) {
@@ -242,7 +243,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   @override
   Widget build(BuildContext context) {
     ref.watch(documentVersionProvider);
-    final isDarkMode = ref.watch(darkModeProvider);
+    final themeMode = ref.watch(themeModeProvider);
     final storage = ref.read(storageProvider);
     final docs = storage.listDocuments();
     final scheme = Theme.of(context).colorScheme;
@@ -313,8 +314,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             tooltip: 'More options',
             onSelected: (action) {
               switch (action) {
-                case _MenuAction.toggleTheme:
-                  ref.read(darkModeProvider.notifier).state = !isDarkMode;
+                case _MenuAction.systemTheme:
+                  ref.read(themeModeProvider.notifier).state = ThemeMode.system;
+                  break;
+                case _MenuAction.lightTheme:
+                  ref.read(themeModeProvider.notifier).state = ThemeMode.light;
+                  break;
+                case _MenuAction.darkTheme:
+                  ref.read(themeModeProvider.notifier).state = ThemeMode.dark;
                   break;
                 case _MenuAction.tips:
                   _showTipsDialog();
@@ -331,16 +338,38 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             },
             itemBuilder: (context) => [
               PopupMenuItem(
-                value: _MenuAction.toggleTheme,
+                value: _MenuAction.systemTheme,
                 child: Row(
                   children: [
-                    Icon(
-                      isDarkMode
-                          ? Icons.dark_mode_rounded
-                          : Icons.light_mode_rounded,
-                    ),
+                    const Icon(Icons.brightness_auto_rounded),
                     const SizedBox(width: 12),
-                    Text(isDarkMode ? 'Dark Mode (On)' : 'Dark Mode (Off)'),
+                    const Expanded(child: Text('System default')),
+                    if (themeMode == ThemeMode.system)
+                      const Icon(Icons.check_rounded, size: 18),
+                  ],
+                ),
+              ),
+              PopupMenuItem(
+                value: _MenuAction.lightTheme,
+                child: Row(
+                  children: [
+                    const Icon(Icons.light_mode_rounded),
+                    const SizedBox(width: 12),
+                    const Expanded(child: Text('Light mode')),
+                    if (themeMode == ThemeMode.light)
+                      const Icon(Icons.check_rounded, size: 18),
+                  ],
+                ),
+              ),
+              PopupMenuItem(
+                value: _MenuAction.darkTheme,
+                child: Row(
+                  children: [
+                    const Icon(Icons.dark_mode_rounded),
+                    const SizedBox(width: 12),
+                    const Expanded(child: Text('Dark mode')),
+                    if (themeMode == ThemeMode.dark)
+                      const Icon(Icons.check_rounded, size: 18),
                   ],
                 ),
               ),

@@ -16,11 +16,11 @@ class LachitScannerApp extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final isDark = ref.watch(darkModeProvider);
+    final themeMode = ref.watch(themeModeProvider);
     return MaterialApp(
       title: 'Lachit Scanner',
       debugShowCheckedModeBanner: false,
-      themeMode: isDark ? ThemeMode.dark : ThemeMode.light,
+      themeMode: themeMode,
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(
           seedColor: const Color(0xFF1B5E3A), // deep green — Lachit branding
