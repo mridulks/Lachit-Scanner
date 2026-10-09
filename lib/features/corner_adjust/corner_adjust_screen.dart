@@ -56,6 +56,7 @@ class _CornerAdjustScreenState extends ConsumerState<CornerAdjustScreen> {
   ui.Image? _decoded;
   List<Point<double>>? _corners; // in IMAGE pixel space
   GutterPath? _gutter; // in flattened spread pixel space
+  List<Point<double>>? _gutterImageControls; // anchored in source image space
   bool _detecting = true;
   bool _saving = false;
 
@@ -114,7 +115,9 @@ class _CornerAdjustScreenState extends ConsumerState<CornerAdjustScreen> {
       _gutter = GutterPath.centered(
         width: spreadWidth.toDouble(),
         height: spreadHeight.toDouble(),
+        controlPointCount: 2,
       );
+      _gutterImageControls = _gutter!.points.map(_gutterPointInImage).toList();
       _detecting = false;
     });
   }
@@ -185,12 +188,9 @@ class _CornerAdjustScreenState extends ConsumerState<CornerAdjustScreen> {
     );
   }
 
-  List<Point<double>> _gutterImagePoints() =>
-      _gutter?.points.map(_gutterPointInImage).toList() ?? const [];
-
   int? _hitTestGutter(Offset screenPos) {
     const hitRadius = 28.0;
-    final points = _gutterImagePoints();
+    final points = _gutterImageControls ?? const <Point<double>>[];
     for (var i = 0; i < points.length; i++) {
       if ((_imageToScreen(points[i]) - screenPos).distance <= hitRadius) {
         return i;
@@ -200,30 +200,12 @@ class _CornerAdjustScreenState extends ConsumerState<CornerAdjustScreen> {
   }
 
   void _updateGutter(Offset screenPosition) {
-    if (_gutter == null || _corners == null) return;
+    if (_gutterImageControls == null || _decoded == null) return;
     final imagePoint = _screenToImage(screenPosition);
-    final control = _gutter!.points[_draggingGutterIndex];
-    final (width, height) = _gutterSize();
-    final c = _corners!;
-    final (rawWidth, rawHeight) = ImageWarper.outputSizeForQuad(c);
-    final rotated = rawHeight > rawWidth;
-    final fixed = rotated ? 1 - control.y / height : control.y / height;
-    final first =
-        rotated ? _lerpPoint(c[0], c[1], fixed) : _lerpPoint(c[0], c[3], fixed);
-    final second =
-        rotated ? _lerpPoint(c[3], c[2], fixed) : _lerpPoint(c[1], c[2], fixed);
-    final dx = second.x - first.x;
-    final dy = second.y - first.y;
-    final denominator = dx * dx + dy * dy;
-    if (denominator == 0) return;
-    final along =
-        ((imagePoint.x - first.x) * dx + (imagePoint.y - first.y) * dy) /
-            denominator;
-    final x = (along.clamp(0.0, 1.0) * width).toDouble();
     setState(() {
-      _gutter = _gutter!.withPoint(
-        _draggingGutterIndex,
-        Point(x, control.y),
+      _gutterImageControls![_draggingGutterIndex] = Point(
+        imagePoint.x.clamp(0.0, _decoded!.width.toDouble()),
+        imagePoint.y.clamp(0.0, _decoded!.height.toDouble()),
       );
     });
   }
@@ -287,13 +269,19 @@ class _CornerAdjustScreenState extends ConsumerState<CornerAdjustScreen> {
           outerCorners: _corners!,
         );
         if (useCenteredGutter) {
+          final (rawWidth, rawHeight) =
+              ImageWarper.outputSizeForQuad(_corners!);
+          final rotated = rawHeight > rawWidth;
+          final gutter = GutterPath.fromImagePoints(
+            imagePoints: _gutterImageControls!,
+            corners: _corners!,
+            width: spread.width.toDouble(),
+            height: spread.height.toDouble(),
+            rotated: rotated,
+          );
           final split = BookProcessor.splitAndWarpPath(
             spread: spread,
-            gutter: _gutter ??
-                GutterPath.centered(
-                  width: spread.width.toDouble(),
-                  height: spread.height.toDouble(),
-                ),
+            gutter: gutter,
             colorMode: _colorMode,
           );
           final docDir = await storage.documentDir(doc.id);
@@ -436,7 +424,7 @@ class _CornerAdjustScreenState extends ConsumerState<CornerAdjustScreen> {
                           _edgeMidpoints().map(_imageToScreen).toList(),
                       gutter: widget.scanKind == ScanKind.book &&
                               widget.bookScanMode == BookScanMode.twoPage
-                          ? _gutterImagePoints().map(_imageToScreen).toList()
+                          ? _gutterImageControls!.map(_imageToScreen).toList()
                           : null,
                     ),
                   ),
@@ -501,7 +489,7 @@ class _CornerAdjustScreenState extends ConsumerState<CornerAdjustScreen> {
                 const Padding(
                   padding: EdgeInsets.only(bottom: 8),
                   child: Text(
-                    'Drag the gutter points if needed, then split the spread.',
+                    'Drag the top and bottom gutter points if needed, then split the spread.',
                     style: TextStyle(color: Colors.white70, fontSize: 12),
                     textAlign: TextAlign.center,
                   ),

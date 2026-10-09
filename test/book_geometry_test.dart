@@ -27,5 +27,50 @@ void main() {
       expect(path.points.first.y, 0);
       expect(path.points.last.y, 120);
     });
+
+    test('two-control centred path exposes only top and bottom handles', () {
+      final path = GutterPath.centered(
+        width: 200,
+        height: 120,
+        controlPointCount: 2,
+      );
+
+      expect(path.points, hasLength(2));
+      expect(path.points, const [Point(100, 0), Point(100, 120)]);
+    });
+
+    test('converts source-photo controls to flattened spread coordinates', () {
+      final path = GutterPath.fromImagePoints(
+        imagePoints: const [Point(50, 0), Point(50, 50), Point(50, 100)],
+        corners: const [
+          Point(0, 0),
+          Point(100, 0),
+          Point(100, 100),
+          Point(0, 100),
+        ],
+        width: 100,
+        height: 100,
+        rotated: false,
+      );
+
+      expect(path.points, const [Point(50, 0), Point(50, 50), Point(50, 100)]);
+    });
+
+    test('converts rotated source-photo controls correctly', () {
+      final path = GutterPath.fromImagePoints(
+        imagePoints: const [Point(0, 20), Point(50, 50), Point(100, 80)],
+        corners: const [
+          Point(0, 0),
+          Point(100, 0),
+          Point(100, 100),
+          Point(0, 100),
+        ],
+        width: 100,
+        height: 100,
+        rotated: true,
+      );
+
+      expect(path.points, const [Point(80, 0), Point(50, 50), Point(20, 100)]);
+    });
   });
 }

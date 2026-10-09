@@ -59,6 +59,28 @@ class GutterPath {
   }) =>
       GutterPath([Point(topX, 0), Point(bottomX, height)]);
 
+  /// Converts gutter controls anchored to the source photo into coordinates
+  /// on the flattened spread produced from [corners].
+  factory GutterPath.fromImagePoints({
+    required List<Point<double>> imagePoints,
+    required List<Point<double>> corners,
+    required double width,
+    required double height,
+    required bool rotated,
+  }) {
+    assert(corners.length == 4);
+    return GutterPath([
+      for (final point in imagePoints)
+        _spreadPoint(
+          point,
+          corners: corners,
+          width: width,
+          height: height,
+          rotated: rotated,
+        ),
+    ]);
+  }
+
   GutterPath withPoint(int index, Point<double> point) {
     final next = [...points];
     next[index] = point;
@@ -78,5 +100,47 @@ class GutterPath {
       }
     }
     return points.last.x;
+  }
+
+  static Point<double> _spreadPoint(
+    Point<double> point, {
+    required List<Point<double>> corners,
+    required double width,
+    required double height,
+    required bool rotated,
+  }) {
+    final topLeft = corners[0];
+    final topRight = corners[1];
+    final bottomRight = corners[2];
+    final bottomLeft = corners[3];
+    final horizontal = topRight - topLeft;
+    final vertical = bottomLeft - topLeft;
+    final bilinear = bottomRight - bottomLeft - topRight + topLeft;
+
+    var u = 0.5;
+    var v = 0.5;
+    for (var i = 0; i < 16; i++) {
+      final estimate =
+          topLeft + horizontal * u + vertical * v + bilinear * (u * v);
+      final error = point - estimate;
+      final derivativeU = horizontal + bilinear * v;
+      final derivativeV = vertical + bilinear * u;
+      final determinant =
+          derivativeU.x * derivativeV.y - derivativeV.x * derivativeU.y;
+      if (determinant.abs() < 1e-12) break;
+      final deltaU =
+          (error.x * derivativeV.y - derivativeV.x * error.y) / determinant;
+      final deltaV =
+          (derivativeU.x * error.y - error.x * derivativeU.y) / determinant;
+      u += deltaU;
+      v += deltaV;
+      if (deltaU.abs() + deltaV.abs() < 1e-10) break;
+    }
+
+    final boundedU = u.clamp(0.0, 1.0);
+    final boundedV = v.clamp(0.0, 1.0);
+    return rotated
+        ? Point(boundedV * width, (1 - boundedU) * height)
+        : Point(boundedU * width, boundedV * height);
   }
 }
