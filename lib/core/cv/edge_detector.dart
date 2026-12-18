@@ -228,6 +228,4 @@ class EdgeDetector {
 }
 
 extension on Point<double> {
-  Point<double> operator -(Point<double> other) =>
-      Point(x - other.x, y - other.y);
 }

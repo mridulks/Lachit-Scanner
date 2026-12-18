@@ -193,17 +193,21 @@ class _ExportScreenState extends ConsumerState<ExportScreen> {
           ),
           const SizedBox(height: 16),
           const Text('Format', style: TextStyle(fontWeight: FontWeight.bold)),
-          RadioListTile<ExportFormat>(
-            title: const Text('PDF'),
-            value: ExportFormat.pdf,
+          RadioGroup<ExportFormat>(
             groupValue: _format,
             onChanged: (v) => setState(() => _format = v!),
-          ),
-          RadioListTile<ExportFormat>(
-            title: const Text('JPEG image(s)'),
-            value: ExportFormat.images,
-            groupValue: _format,
-            onChanged: (v) => setState(() => _format = v!),
+            child: const Column(
+              children: [
+                RadioListTile<ExportFormat>(
+                  title: Text('PDF'),
+                  value: ExportFormat.pdf,
+                ),
+                RadioListTile<ExportFormat>(
+                  title: Text('JPEG image(s)'),
+                  value: ExportFormat.images,
+                ),
+              ],
+            ),
           ),
           const Divider(height: 32),
           if (_format == ExportFormat.pdf) ...[
@@ -211,46 +215,50 @@ class _ExportScreenState extends ConsumerState<ExportScreen> {
               'Page size',
               style: TextStyle(fontWeight: FontWeight.bold),
             ),
-            RadioListTile<PdfPageSizing>(
-              title: const Text('Match scanned image'),
-              value: PdfPageSizing.matchImage,
+            RadioGroup<PdfPageSizing>(
               groupValue: _sizing,
-              onChanged: (v) => setState(() => _sizing = v!),
-            ),
-            RadioListTile<PdfPageSizing>(
-              title: const Text('A4 (fit)'),
-              value: PdfPageSizing.a4Fit,
-              groupValue: _sizing,
-              onChanged: (v) => setState(() => _sizing = v!),
-            ),
-            RadioListTile<PdfPageSizing>(
-              title: const Text('US Letter (fit)'),
-              value: PdfPageSizing.letterFit,
-              groupValue: _sizing,
-              onChanged: (v) => setState(() => _sizing = v!),
+              onChanged: (value) => setState(() => _sizing = value!),
+              child: const Column(
+                children: [
+                  RadioListTile<PdfPageSizing>(
+                    title: Text('Match scanned image'),
+                    value: PdfPageSizing.matchImage,
+                  ),
+                  RadioListTile<PdfPageSizing>(
+                    title: Text('A4 (fit)'),
+                    value: PdfPageSizing.a4Fit,
+                  ),
+                  RadioListTile<PdfPageSizing>(
+                    title: Text('US Letter (fit)'),
+                    value: PdfPageSizing.letterFit,
+                  ),
+                ],
+              ),
             ),
           ] else ...[
             const Text(
               'Quality',
               style: TextStyle(fontWeight: FontWeight.bold),
             ),
-            RadioListTile<ExportQuality>(
-              title: const Text('Small — best for chat/email'),
-              value: ExportQuality.small,
+            RadioGroup<ExportQuality>(
               groupValue: _quality,
-              onChanged: (v) => setState(() => _quality = v!),
-            ),
-            RadioListTile<ExportQuality>(
-              title: const Text('Balanced'),
-              value: ExportQuality.balanced,
-              groupValue: _quality,
-              onChanged: (v) => setState(() => _quality = v!),
-            ),
-            RadioListTile<ExportQuality>(
-              title: const Text('Best — original resolution'),
-              value: ExportQuality.best,
-              groupValue: _quality,
-              onChanged: (v) => setState(() => _quality = v!),
+              onChanged: (value) => setState(() => _quality = value!),
+              child: const Column(
+                children: [
+                  RadioListTile<ExportQuality>(
+                    title: Text('Small — best for chat/email'),
+                    value: ExportQuality.small,
+                  ),
+                  RadioListTile<ExportQuality>(
+                    title: Text('Balanced'),
+                    value: ExportQuality.balanced,
+                  ),
+                  RadioListTile<ExportQuality>(
+                    title: Text('Best — original resolution'),
+                    value: ExportQuality.best,
+                  ),
+                ],
+              ),
             ),
           ],
           const SizedBox(height: 24),

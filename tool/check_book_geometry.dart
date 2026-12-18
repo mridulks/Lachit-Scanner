@@ -1,5 +1,6 @@
 import 'dart:math';
 
+import 'package:flutter/foundation.dart';
 import 'package:lachit_scanner/core/cv/book_geometry.dart';
 
 void main() {
@@ -16,5 +17,7 @@ void main() {
       centered.points.any((point) => point.x != 100)) {
     throw StateError('Centred gutter generation failed.');
   }
-  print('Book geometry checks passed.');
+  if (kDebugMode) {
+    print('Book geometry checks passed.');
+  }
 }
