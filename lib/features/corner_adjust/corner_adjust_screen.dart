@@ -243,6 +243,8 @@ class _CornerAdjustScreenState extends ConsumerState<CornerAdjustScreen> {
             imageBytes: _bytes!,
             corners: _corners!,
             colorMode: _colorMode,
+            removeFingers: true,
+            dewarp: false,
           );
           final docDir = await storage.documentDir(doc.id);
           final pageId = storage.newId();
@@ -323,6 +325,8 @@ class _CornerAdjustScreenState extends ConsumerState<CornerAdjustScreen> {
         imageBytes: _bytes!,
         corners: _corners!,
         colorMode: _colorMode,
+        removeFingers: true,
+        dewarp: false,
       );
       final pageId = storage.newId();
       final outPath = '${docDir.path}/$pageId.jpg';

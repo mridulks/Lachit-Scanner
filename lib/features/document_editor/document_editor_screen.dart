@@ -192,6 +192,7 @@ class _DocumentEditorScreenState extends ConsumerState<DocumentEditorScreen> {
           page: page,
           index: index,
           total: pages.length,
+          document: _doc,
         ),
       ),
     );
@@ -332,6 +333,7 @@ class _DocumentEditorScreenState extends ConsumerState<DocumentEditorScreen> {
                             page: page,
                             index: index,
                             total: pages.length,
+                            document: doc,
                           ),
                         ),
                       ),

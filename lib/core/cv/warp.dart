@@ -11,6 +11,8 @@ import 'dart:typed_data';
 
 import 'package:opencv_dart/opencv_dart.dart' as cv;
 
+import 'finger_remover.dart';
+import 'page_dewarp.dart';
 import '../../models/page.dart';
 
 class WarpResult {
@@ -22,23 +24,33 @@ class WarpResult {
 
 class ImageWarper {
   /// Warps [imageBytes] using the 4 [corners] (in the SAME pixel space as
-  /// the image, ordered TL, TR, BR, BL) into a flat rectangle, then applies
-  /// the requested [colorMode]. This is the Document Mode entry point.
+  /// the image, ordered TL, TR, BR, BL) into a flat rectangle, optionally
+  /// removing border fingers and flattening curved text lines, then applies
+  /// the requested [colorMode]. This is the Document & single-page Book
+  /// Mode entry point.
   static WarpResult warpAndEnhance({
     required Uint8List imageBytes,
     required List<Point<double>> corners,
     required ColorMode colorMode,
+    bool removeFingers = false,
+    bool dewarp = false,
   }) {
     final src = cv.imdecode(imageBytes, cv.IMREAD_COLOR);
     cv.Mat warped = cv.Mat.empty();
+    cv.Mat cleaned = cv.Mat.empty();
+    cv.Mat dewarped = cv.Mat.empty();
     cv.Mat enhanced = cv.Mat.empty();
     try {
       warped = warpMatToQuadFlat(src, corners);
-      enhanced = applyColorMode(warped, colorMode);
+      cleaned = removeFingers ? FingerRemover.remove(warped).image : warped.clone();
+      dewarped = dewarp ? PageDewarper.dewarp(cleaned).image : cleaned.clone();
+      enhanced = applyColorMode(dewarped, colorMode);
       return encodeJpeg(enhanced);
     } finally {
       src.dispose();
       warped.dispose();
+      cleaned.dispose();
+      dewarped.dispose();
       enhanced.dispose();
     }
   }

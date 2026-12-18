@@ -15,6 +15,8 @@ import 'package:opencv_dart/opencv_dart.dart' as cv;
 
 import '../../models/page.dart';
 import 'book_geometry.dart';
+import 'finger_remover.dart';
+import 'page_dewarp.dart';
 import 'warp.dart';
 
 /// A straight line marking where to split the flattened spread —
@@ -57,16 +59,14 @@ class BookProcessor {
   /// Stage 3 + 4 (design doc §4 step 3): split the already-flattened
   /// [spread] at [gutter], independently re-warp each half (this is what
   /// corrects any tilt the gutter line captured — a plain crop wouldn't),
-  /// then apply [colorMode] and encode both halves.
-  ///
-  /// Because stage 1 already flattened the outer boundary, the top/
-  /// bottom/outer edges of each half are already known straight lines at
-  /// (0,0)-(W,0)-(W,H)-(0,H) — only the gutter (4th edge) needed
-  /// marking, which the user did directly on the corner-adjust screen.
+  /// then apply optional finger removal, spine-curve dewarping, and
+  /// [colorMode] enhancement.
   static BookSplitResult splitAndWarp({
     required WarpResult spread,
     required GutterLine gutter,
     required ColorMode colorMode,
+    bool dewarp = false,
+    bool removeFingers = true,
   }) =>
       splitAndWarpPath(
         spread: spread,
@@ -76,19 +76,29 @@ class BookProcessor {
           height: spread.height.toDouble(),
         ),
         colorMode: colorMode,
+        dewarp: dewarp,
+        removeFingers: removeFingers,
       );
 
-  /// V2 entry point. The current perspective-only fallback reduces the
-  /// path to its end points because a homography only accepts four corners.
-  /// The full path is preserved in the model/UI for future mesh dewarping.
+  /// V3 entry point: splits at [gutter], optionally removes border fingers
+  /// and flattens bowed text lines near the spine before applying [colorMode].
+  ///
+  /// [dewarp] defaults to false so multi-page book scanning stays fast; users
+  /// can still trigger curve flattening on demand in ImageEnhancementScreen.
   static BookSplitResult splitAndWarpPath({
     required WarpResult spread,
     required GutterPath gutter,
     required ColorMode colorMode,
+    bool dewarp = false,
+    bool removeFingers = true,
   }) {
     final spreadMat = cv.imdecode(spread.jpegBytes, cv.IMREAD_COLOR);
     cv.Mat leftWarped = cv.Mat.empty();
     cv.Mat rightWarped = cv.Mat.empty();
+    cv.Mat leftCleaned = cv.Mat.empty();
+    cv.Mat rightCleaned = cv.Mat.empty();
+    cv.Mat leftDewarped = cv.Mat.empty();
+    cv.Mat rightDewarped = cv.Mat.empty();
     cv.Mat leftEnhanced = cv.Mat.empty();
     cv.Mat rightEnhanced = cv.Mat.empty();
     try {
@@ -111,8 +121,24 @@ class BookProcessor {
       leftWarped = ImageWarper.warpMatToQuadFlat(spreadMat, leftQuad);
       rightWarped = ImageWarper.warpMatToQuadFlat(spreadMat, rightQuad);
 
-      leftEnhanced = ImageWarper.applyColorMode(leftWarped, colorMode);
-      rightEnhanced = ImageWarper.applyColorMode(rightWarped, colorMode);
+      if (removeFingers) {
+        leftCleaned = FingerRemover.remove(leftWarped).image;
+        rightCleaned = FingerRemover.remove(rightWarped).image;
+      } else {
+        leftCleaned = leftWarped.clone();
+        rightCleaned = rightWarped.clone();
+      }
+
+      if (dewarp) {
+        leftDewarped = PageDewarper.dewarp(leftCleaned).image;
+        rightDewarped = PageDewarper.dewarp(rightCleaned).image;
+      } else {
+        leftDewarped = leftCleaned.clone();
+        rightDewarped = rightCleaned.clone();
+      }
+
+      leftEnhanced = ImageWarper.applyColorMode(leftDewarped, colorMode);
+      rightEnhanced = ImageWarper.applyColorMode(rightDewarped, colorMode);
 
       final leftResult = ImageWarper.encodeJpeg(leftEnhanced);
       final rightResult = ImageWarper.encodeJpeg(rightEnhanced);
@@ -122,6 +148,10 @@ class BookProcessor {
       spreadMat.dispose();
       leftWarped.dispose();
       rightWarped.dispose();
+      leftCleaned.dispose();
+      rightCleaned.dispose();
+      leftDewarped.dispose();
+      rightDewarped.dispose();
       leftEnhanced.dispose();
       rightEnhanced.dispose();
     }
