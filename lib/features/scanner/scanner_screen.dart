@@ -1,17 +1,18 @@
 // Scanner screen: live camera preview, tap-to-capture, then run static
 // (single-shot) edge detection on the captured frame before handing off
-// to the corner-adjust screen. Live-frame-stream auto-capture is Phase 2
-// (design doc §3 "stability check") — deliberately not here yet.
+// to the corner-adjust screen.
 //
-// Shared by both Document and Book Mode (design doc §1's core decision:
-// one custom CV pipeline for both) — [scanKind] only changes the framing
-// guide shape/hint text here, and which downstream pipeline
-// CornerAdjustScreen runs after confirm.
+// Keeps the app UI rock-solid in portrait (like native camera apps) while
+// reading the camera plugin's hardware deviceOrientation stream so rotating
+// the phone sideways for a two-page book spread smoothly rotates only the
+// viewfinder icons, hint pill, and framing guide — never jarring OS screen
+// rotation or misaligned shutter buttons.
 
 import 'dart:io';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../core/scan_kind.dart';
 import '../corner_adjust/corner_adjust_screen.dart';
@@ -20,9 +21,6 @@ class ScannerScreen extends StatefulWidget {
   final ScanKind scanKind;
   final BookScanMode bookScanMode;
 
-  /// If provided, the captured page is added to this existing document;
-  /// otherwise the caller creates a new document once the first page is
-  /// confirmed (kept simple for Phase 1 — one document per scan session).
   const ScannerScreen({
     super.key,
     this.scanKind = ScanKind.document,
@@ -39,12 +37,26 @@ class _ScannerScreenState extends State<ScannerScreen> {
   bool _capturing = false;
   bool _changingFlash = false;
   FlashMode _flashMode = FlashMode.auto;
+  DeviceOrientation _deviceOrientation = DeviceOrientation.portraitUp;
+  Offset? _focusRingOffset;
   String? _error;
 
   @override
   void initState() {
     super.initState();
+    // Keep the app chrome locked in portrait so rotating the phone sideways
+    // for wide two-page spreads never flips or clips the shutter UI.
+    SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]);
     _setup();
+  }
+
+  void _onControllerChanged() {
+    final controller = _controller;
+    if (controller == null || !mounted) return;
+    final next = controller.value.deviceOrientation;
+    if (next != _deviceOrientation) {
+      setState(() => _deviceOrientation = next);
+    }
   }
 
   Future<void> _setup() async {
@@ -54,23 +66,110 @@ class _ScannerScreenState extends State<ScannerScreen> {
         (c) => c.lensDirection == CameraLensDirection.back,
         orElse: () => cameras.first,
       );
-      _controller = CameraController(
-        back,
-        ResolutionPreset.veryHigh, // full-res needed at capture time
-        enableAudio: false,
-        imageFormatGroup: ImageFormatGroup.jpeg,
-      );
-      _initFuture = _controller!.initialize();
-      await _initFuture;
+
+      // Prefer the sensor's full resolution for crisp text detail; fall
+      // back to veryHigh on devices that fail to initialize max preset.
+      CameraController? initializedController;
+      Object? lastError;
+      for (final preset in const [
+        ResolutionPreset.max,
+        ResolutionPreset.veryHigh,
+      ]) {
+        final candidate = CameraController(
+          back,
+          preset,
+          enableAudio: false,
+          imageFormatGroup: ImageFormatGroup.jpeg,
+        );
+        try {
+          _initFuture = candidate.initialize();
+          await _initFuture;
+          initializedController = candidate;
+          break;
+        } catch (e) {
+          lastError = e;
+          await candidate.dispose();
+        }
+      }
+
+      if (initializedController == null) {
+        throw lastError ?? StateError('No supported camera resolution found.');
+      }
+      _controller = initializedController;
+      _controller!.addListener(_onControllerChanged);
+      _deviceOrientation = _controller!.value.deviceOrientation;
+
       try {
         await _controller!.setFlashMode(_flashMode);
       } catch (_) {
         // Some cameras do not expose a flash; the preview remains usable.
       }
+      try {
+        await _controller!.setFocusMode(FocusMode.auto);
+      } catch (_) {
+        // Device does not allow explicit focus-mode selection.
+      }
+      try {
+        await _controller!.setExposureMode(ExposureMode.auto);
+      } catch (_) {
+        // Device does not allow explicit exposure-mode selection.
+      }
+      try {
+        await _controller!.unlockCaptureOrientation();
+      } catch (_) {
+        // Some platforms do not support unlocking capture orientation.
+      }
       if (mounted) setState(() {});
     } catch (e) {
       setState(() => _error = 'Camera unavailable: $e');
     }
+  }
+
+  bool get _isHeldLandscape =>
+      _deviceOrientation == DeviceOrientation.landscapeLeft ||
+      _deviceOrientation == DeviceOrientation.landscapeRight;
+
+  /// Turns (in 90° steps) to rotate icons and hint pill so they stay
+  /// upright relative to how the user is holding the phone.
+  double get _uiTurns => switch (_deviceOrientation) {
+        DeviceOrientation.landscapeLeft => 0.25,
+        DeviceOrientation.landscapeRight => -0.25,
+        DeviceOrientation.portraitDown => 0.5,
+        DeviceOrientation.portraitUp => 0.0,
+      };
+
+  Future<void> _onTapToFocus(
+    TapUpDetails details,
+    BoxConstraints constraints,
+  ) async {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized || _capturing) {
+      return;
+    }
+    final width = constraints.maxWidth;
+    final height = constraints.maxHeight;
+    if (width <= 0 || height <= 0) return;
+
+    final local = details.localPosition;
+    final point = Offset(
+      (local.dx / width).clamp(0.0, 1.0),
+      (local.dy / height).clamp(0.0, 1.0),
+    );
+
+    setState(() => _focusRingOffset = local);
+    try {
+      await controller.setFocusPoint(point);
+      await controller.setExposurePoint(point);
+      await controller.setFocusMode(FocusMode.auto);
+    } catch (_) {
+      // Ignore on cameras that don't support manual focus/exposure points.
+    }
+
+    Future.delayed(const Duration(milliseconds: 900), () {
+      if (mounted && _focusRingOffset == local) {
+        setState(() => _focusRingOffset = null);
+      }
+    });
   }
 
   Future<void> _capture() async {
@@ -144,7 +243,9 @@ class _ScannerScreenState extends State<ScannerScreen> {
 
   @override
   void dispose() {
+    _controller?.removeListener(_onControllerChanged);
     _controller?.dispose();
+    SystemChrome.setPreferredOrientations(const []);
     super.dispose();
   }
 
@@ -175,104 +276,149 @@ class _ScannerScreenState extends State<ScannerScreen> {
               child: CircularProgressIndicator(color: Colors.white),
             );
           }
-          return Stack(
-            fit: StackFit.expand,
+          final controller = _controller!;
+          final rawAspect = controller.value.aspectRatio;
+          // App stays locked to portrait, so preview box always uses the
+          // portrait sensor ratio (1 / rawAspect when rawAspect > 1).
+          final previewAspect = rawAspect > 1 ? 1 / rawAspect : rawAspect;
+
+          final guideWidth = _isHeldLandscape ? 0.92 : 0.86;
+          final guideHeight = _isHeldLandscape ? 0.62 : 0.82;
+
+          return Column(
             children: [
-              CameraPreview(_controller!),
+              // Clean top bar for hint + flash so nothing ever sits on top
+              // of the book pages.
               SafeArea(
-                child: Align(
-                  alignment: Alignment.topRight,
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: PopupMenuButton<FlashMode>(
-                      tooltip: 'Flash: ${_flashLabel(_flashMode)}',
-                      enabled: !_capturing && !_changingFlash,
-                      onSelected: _setFlashMode,
-                      icon: Icon(_flashIcon(_flashMode)),
-                      color: Colors.black.withValues(alpha: 0.92),
-                      itemBuilder: (context) => [
-                        for (final mode in FlashMode.values)
-                          PopupMenuItem<FlashMode>(
-                            value: mode,
-                            child: Row(
-                              children: [
-                                Icon(
-                                  _flashIcon(mode),
-                                  color: Colors.white,
+                bottom: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: isBook
+                            ? Text(
+                                _isHeldLandscape
+                                    ? 'Wide book mode — hold steady'
+                                    : 'Place open book on a plain surface',
+                                style: const TextStyle(
+                                  color: Colors.white70,
+                                  fontSize: 13,
                                 ),
-                                const SizedBox(width: 12),
-                                Text(
-                                  _flashLabel(mode),
-                                  style: const TextStyle(color: Colors.white),
+                              )
+                            : const SizedBox.shrink(),
+                      ),
+                      AnimatedRotation(
+                        turns: _uiTurns,
+                        duration: const Duration(milliseconds: 220),
+                        child: PopupMenuButton<FlashMode>(
+                          tooltip: 'Flash: ${_flashLabel(_flashMode)}',
+                          enabled: !_capturing && !_changingFlash,
+                          onSelected: _setFlashMode,
+                          icon: Icon(
+                            _flashIcon(_flashMode),
+                            color: Colors.white,
+                          ),
+                          color: Colors.black.withValues(alpha: 0.92),
+                          itemBuilder: (context) => [
+                            for (final mode in FlashMode.values)
+                              PopupMenuItem<FlashMode>(
+                                value: mode,
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      _flashIcon(mode),
+                                      color: Colors.white,
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Text(
+                                      _flashLabel(mode),
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                    const Spacer(),
+                                    if (_flashMode == mode)
+                                      const Icon(
+                                        Icons.check,
+                                        color: Colors.white,
+                                      ),
+                                  ],
                                 ),
-                                const Spacer(),
-                                if (_flashMode == mode)
-                                  const Icon(
-                                    Icons.check,
-                                    color: Colors.white,
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Expanded(
+                child: Center(
+                  child: AspectRatio(
+                    aspectRatio: previewAspect,
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        return GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTapUp: (details) =>
+                              _onTapToFocus(details, constraints),
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              CameraPreview(controller),
+                              Center(
+                                child: AnimatedFractionallySizedBox(
+                                  duration: const Duration(milliseconds: 220),
+                                  widthFactor: guideWidth,
+                                  heightFactor: guideHeight,
+                                  child: DecoratedBox(
+                                    decoration: BoxDecoration(
+                                      border: Border.all(
+                                        color: Colors.white
+                                            .withValues(alpha: 0.65),
+                                        width: 2,
+                                      ),
+                                    ),
                                   ),
-                              ],
-                            ),
+                                ),
+                              ),
+                              if (_focusRingOffset != null)
+                                Positioned(
+                                  left: _focusRingOffset!.dx - 28,
+                                  top: _focusRingOffset!.dy - 28,
+                                  child: IgnorePointer(
+                                    child: Container(
+                                      width: 56,
+                                      height: 56,
+                                      decoration: BoxDecoration(
+                                        border: Border.all(
+                                          color: Colors.amberAccent,
+                                          width: 2,
+                                        ),
+                                        borderRadius: BorderRadius.circular(8),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
                           ),
-                      ],
+                        );
+                      },
                     ),
                   ),
                 ),
               ),
-              // Simple framing guide — real-time quad overlay arrives in
-              // Phase 2 alongside the frame-stream detector. Book Mode
-              // gets a wider box, matching an open spread's aspect ratio.
-              Center(
-                child: FractionallySizedBox(
-                  widthFactor: isBook ? 0.92 : 0.85,
-                  heightFactor: isBook ? 0.55 : 0.7,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      border: Border.all(
-                        color: Colors.white.withValues(alpha: 0.6),
-                        width: 2,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              if (isBook)
-                SafeArea(
-                  child: Align(
-                    alignment: Alignment.topCenter,
-                    child: Padding(
-                      padding: const EdgeInsets.only(top: 16),
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.55),
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: const Padding(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 8,
-                          ),
-                          child: Text(
-                            'For best results, place the open book on a\n'
-                            'plain, contrasting surface',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(color: Colors.white, fontSize: 13),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
               SafeArea(
-                child: Align(
-                  alignment: Alignment.bottomCenter,
-                  child: Padding(
-                    padding: const EdgeInsets.only(bottom: 32),
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 20),
+                  child: Center(
                     child: GestureDetector(
                       onTap: _capturing ? null : _capture,
                       child: Container(
-                        width: 74,
-                        height: 74,
+                        width: 72,
+                        height: 72,
                         decoration: BoxDecoration(
                           shape: BoxShape.circle,
                           color: Colors.white,

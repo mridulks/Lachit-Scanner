@@ -4,6 +4,8 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:opencv_dart/opencv_dart.dart' as cv;
 
+import '../../core/cv/finger_remover.dart';
+import '../../core/cv/page_dewarp.dart';
 import '../../core/cv/warp.dart';
 import '../../models/page.dart';
 
@@ -24,6 +26,7 @@ class _ImageEnhancementScreenState extends State<ImageEnhancementScreen> {
   double _shadowRemoval = 0;
   double _sharpness = 0;
   bool _saving = false;
+  bool _applyingTool = false;
 
   @override
   void initState() {
@@ -34,6 +37,86 @@ class _ImageEnhancementScreenState extends State<ImageEnhancementScreen> {
   Future<void> _load() async {
     final bytes = await File(widget.page.imagePath).readAsBytes();
     if (mounted) setState(() => _bytes = bytes);
+  }
+
+  Future<void> _runFingerRemoval() async {
+    final bytes = _bytes;
+    if (bytes == null || _saving || _applyingTool) return;
+    setState(() => _applyingTool = true);
+    cv.Mat? source;
+    FingerRemovalResult? res;
+    try {
+      source = cv.imdecode(bytes, cv.IMREAD_COLOR);
+      res = FingerRemover.remove(source);
+      if (res.removedRegions > 0) {
+        final encoded = ImageWarper.encodeJpeg(res.image);
+        if (mounted) {
+          setState(() => _bytes = encoded.jpegBytes);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                'Removed ${res.removedRegions} edge region(s). Tap Save to keep.',
+              ),
+            ),
+          );
+        }
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('No fingers detected along the page margins.'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Finger removal failed: $e')),
+        );
+      }
+    } finally {
+      source?.dispose();
+      res?.image.dispose();
+      if (mounted) setState(() => _applyingTool = false);
+    }
+  }
+
+  Future<void> _runDewarp() async {
+    final bytes = _bytes;
+    if (bytes == null || _saving || _applyingTool) return;
+    setState(() => _applyingTool = true);
+    cv.Mat? source;
+    DewarpResult? res;
+    try {
+      source = cv.imdecode(bytes, cv.IMREAD_COLOR);
+      res = PageDewarper.dewarp(source);
+      if (res.applied) {
+        final encoded = ImageWarper.encodeJpeg(res.image);
+        if (mounted) {
+          setState(() => _bytes = encoded.jpegBytes);
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Flattened curved text lines. Tap Save to keep.'),
+            ),
+          );
+        }
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Page already looks flat — no curve correction needed.'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Curve flattening failed: $e')),
+        );
+      }
+    } finally {
+      source?.dispose();
+      res?.image.dispose();
+      if (mounted) setState(() => _applyingTool = false);
+    }
   }
 
   void _preset(String name) {
@@ -176,6 +259,26 @@ class _ImageEnhancementScreenState extends State<ImageEnhancementScreen> {
                     ),
                   ),
                   const SizedBox(height: 18),
+                  Text('Cleanup tools',
+                      style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: _applyingTool ? null : _runFingerRemoval,
+                        icon: const Icon(Icons.auto_fix_high, size: 18),
+                        label: const Text('Remove fingers'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _applyingTool ? null : _runDewarp,
+                        icon: const Icon(Icons.straighten, size: 18),
+                        label: const Text('Flatten curve'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 18),
                   Text('Presets',
                       style: Theme.of(context).textTheme.titleMedium),
                   const SizedBox(height: 8),
@@ -234,7 +337,7 @@ class _ImageEnhancementScreenState extends State<ImageEnhancementScreen> {
                           value: ColorMode.color, label: Text('Color')),
                       ButtonSegment(
                         value: ColorMode.grayscale,
-                        label: Text('Grayscale'),
+                        label: Text('Gray', maxLines: 1, softWrap: false),
                       ),
                       ButtonSegment(value: ColorMode.bw, label: Text('B&W')),
                     ],

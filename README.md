@@ -1,3 +1,7 @@
+flutter clean && flutter pub get
+flutter build apk --debug --no-pub
+
+
 # Lachit Scanner — Phase 1
 
 Free, offline, no-watermark document scanner. Phase 1 scope (per the design

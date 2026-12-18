@@ -126,7 +126,15 @@ class ImageWarper {
     // version since corners are sub-pixel Point2f.
     final m = cv.getPerspectiveTransform2f(srcPts, dstPts);
     try {
-      return cv.warpPerspective(src, m, (outW, outH));
+      // INTER_CUBIC keeps small printed text much sharper than the default
+      // bilinear INTER_LINEAR; BORDER_REPLICATE avoids dark edge bleed.
+      return cv.warpPerspective(
+        src,
+        m,
+        (outW, outH),
+        flags: cv.INTER_CUBIC,
+        borderMode: cv.BORDER_REPLICATE,
+      );
     } finally {
       m.dispose();
     }
@@ -174,48 +182,170 @@ class ImageWarper {
   static double _dist(Point<double> a, Point<double> b) =>
       sqrt(pow(a.x - b.x, 2) + pow(a.y - b.y, 2));
 
+  /// Flattens uneven lighting and spine/hand shadows using background
+  /// illumination division on a single-channel luminance [channel].
+  ///
+  /// Runs the morphological dilation + Gaussian blur on a downscaled copy
+  /// so it stays fast on full-resolution phone camera captures while still
+  /// producing a smooth illumination estimate.
+  static cv.Mat _flattenIlluminationChannel(
+    cv.Mat channel, {
+    required double strength,
+  }) {
+    final s = strength.clamp(0.0, 1.0);
+    if (s <= 0.0) return channel.clone();
+
+    const int analysisMaxDim = 320;
+    final longest = max(channel.cols, channel.rows);
+    final scale = longest > analysisMaxDim ? analysisMaxDim / longest : 1.0;
+    final smallW = max(16, (channel.cols * scale).round());
+    final smallH = max(16, (channel.rows * scale).round());
+
+    cv.Mat small = cv.Mat.empty();
+    cv.Mat kernel = cv.Mat.empty();
+    cv.Mat dilated = cv.Mat.empty();
+    cv.Mat bgSmall = cv.Mat.empty();
+    cv.Mat bgFull = cv.Mat.empty();
+    cv.Mat normalized = cv.Mat.empty();
+    try {
+      small = scale < 1.0
+          ? cv.resize(channel, (smallW, smallH), interpolation: cv.INTER_AREA)
+          : channel.clone();
+      // Remove dark ink strokes so only paper tone + shadows remain.
+      kernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, (19, 19));
+      dilated = cv.dilate(small, kernel);
+      bgSmall = cv.gaussianBlur(dilated, (31, 31), 0);
+      bgFull = scale < 1.0
+          ? cv.resize(
+              bgSmall,
+              (channel.cols, channel.rows),
+              interpolation: cv.INTER_LINEAR,
+            )
+          : bgSmall.clone();
+
+      normalized = cv.divide(channel, bgFull, scale: 255.0);
+      if (s >= 0.99) {
+        final out = normalized;
+        normalized = cv.Mat.empty();
+        return out;
+      }
+      return cv.addWeighted(channel, 1.0 - s, normalized, s, 0);
+    } finally {
+      small.dispose();
+      kernel.dispose();
+      dilated.dispose();
+      bgSmall.dispose();
+      bgFull.dispose();
+      normalized.dispose();
+    }
+  }
+
+  /// Removes uneven lighting and spine/hand shadows in CIE LAB space so
+  /// paper whitens naturally without shifting ink, header, or diagram colors.
+  static cv.Mat removeShadowsLab(cv.Mat input, {double strength = 0.72}) {
+    if (strength <= 0.0) return input.clone();
+    cv.Mat lab = cv.Mat.empty();
+    cv.VecMat? channels;
+    cv.Mat lFlat = cv.Mat.empty();
+    cv.VecMat? mergedChannels;
+    cv.Mat merged = cv.Mat.empty();
+    try {
+      lab = cv.cvtColor(input, cv.COLOR_BGR2Lab);
+      channels = cv.split(lab);
+      lFlat = _flattenIlluminationChannel(channels[0], strength: strength);
+      mergedChannels = cv.VecMat.fromList([lFlat, channels[1], channels[2]]);
+      merged = cv.merge(mergedChannels);
+      return cv.cvtColor(merged, cv.COLOR_Lab2BGR);
+    } finally {
+      lab.dispose();
+      channels?.dispose();
+      lFlat.dispose();
+      mergedChannels?.dispose();
+      merged.dispose();
+    }
+  }
+
+  /// Subtle unsharp mask tuned for crisp printed text without strong halos.
+  static cv.Mat unsharpMask(
+    cv.Mat input, {
+    double amount = 0.35,
+    double sigma = 1.0,
+  }) {
+    if (amount <= 0.0) return input.clone();
+    cv.Mat blurred = cv.Mat.empty();
+    try {
+      blurred = cv.gaussianBlur(input, (0, 0), sigma);
+      return cv.addWeighted(input, 1.0 + amount, blurred, -amount, 0);
+    } finally {
+      blurred.dispose();
+    }
+  }
+
   /// Applies the requested enhancement. Public (was private) so
   /// BookProcessor can apply it per-half after the second-stage warp.
   static cv.Mat applyColorMode(cv.Mat input, ColorMode mode) {
     switch (mode) {
       case ColorMode.color:
-        // Mild contrast/white-balance normalization only.
-        return cv.convertScaleAbs(input, alpha: 1.08, beta: 6);
+        // Natural "clean scan" enhancement: flatten shadows in LAB so colors
+        // stay true, add light contrast polish, then sharpen fine text.
+        cv.Mat flattened = cv.Mat.empty();
+        cv.Mat polished = cv.Mat.empty();
+        try {
+          flattened = removeShadowsLab(input, strength: 0.72);
+          polished = cv.convertScaleAbs(flattened, alpha: 1.06, beta: -6);
+          return unsharpMask(polished, amount: 0.35, sigma: 1.0);
+        } finally {
+          flattened.dispose();
+          polished.dispose();
+        }
 
       case ColorMode.grayscale:
-        final gray = cv.cvtColor(input, cv.COLOR_BGR2GRAY);
+        cv.Mat gray = cv.Mat.empty();
+        cv.Mat flattened = cv.Mat.empty();
+        cv.Mat equalized = cv.Mat.empty();
         try {
+          gray = cv.cvtColor(input, cv.COLOR_BGR2GRAY);
+          flattened = _flattenIlluminationChannel(gray, strength: 0.85);
           // CLAHE's constructor takes positional args in dartcv4 1.1.8,
           // not named params: CLAHE([clipLimit = 40, tileGridSize = (8,8)])
-          final clahe = cv.CLAHE(2.0, (8, 8));
-          return clahe.apply(gray);
+          final clahe = cv.CLAHE(1.5, (8, 8));
+          equalized = clahe.apply(flattened);
+          return unsharpMask(equalized, amount: 0.30, sigma: 1.0);
         } finally {
           gray.dispose();
+          flattened.dispose();
+          equalized.dispose();
         }
 
       case ColorMode.bw:
-        final gray = cv.cvtColor(input, cv.COLOR_BGR2GRAY);
+        cv.Mat gray = cv.Mat.empty();
+        cv.Mat flattened = cv.Mat.empty();
         cv.Mat denoised = cv.Mat.empty();
         try {
-          // Median blur gives the cleaner result for the current page
-          // captures while retaining the edges of printed characters.
-          denoised = cv.medianBlur(gray, 3);
+          gray = cv.cvtColor(input, cv.COLOR_BGR2GRAY);
+          // Flatten illumination before adaptive thresholding so spine shadows
+          // do not collapse into dark patches.
+          flattened = _flattenIlluminationChannel(gray, strength: 0.90);
+          denoised = cv.medianBlur(flattened, 3);
           return cv.adaptiveThreshold(
             denoised,
             255,
             cv.ADAPTIVE_THRESH_GAUSSIAN_C,
             cv.THRESH_BINARY,
-            25, // block size tuned for typical phone-camera DPI
-            10, // C — removes small background variations
+            31, // block size tuned for high-res phone-camera DPI
+            12, // C — clears faint paper texture while preserving thin strokes
           );
         } finally {
           gray.dispose();
+          flattened.dispose();
           denoised.dispose();
         }
     }
   }
 
-  /// Applies non-destructive editor controls to an already processed page.
+  /// Applies non-destructive editor controls to a page image.
+  /// Works consistently across Color, Grayscale, and B&W modes so the
+  /// shadow-removal slider has a visible effect in every mode.
   /// The returned Mat is owned by the caller.
   static cv.Mat adjustPage(
     cv.Mat input, {
@@ -225,45 +355,79 @@ class ImageWarper {
     double shadowRemoval = 0,
     double sharpness = 0,
   }) {
-    cv.Mat adjusted = cv.convertScaleAbs(
-      input,
-      alpha: contrast,
-      beta: brightness,
-    );
-    cv.Mat? normalized;
-    cv.Mat? sharpened;
+    cv.Mat working = input.clone();
     try {
-      if (sharpness > 0) {
-        final blurred = cv.gaussianBlur(adjusted, (0, 0), 3);
-        sharpened = cv.addWeighted(
-          adjusted,
-          1 + sharpness,
-          blurred,
-          -sharpness,
-          0,
+      // 1. Apply mode conversion + illumination flattening first.
+      if (colorMode == ColorMode.color) {
+        if (shadowRemoval > 0) {
+          final flat = removeShadowsLab(working, strength: shadowRemoval);
+          working.dispose();
+          working = flat;
+        }
+      } else if (colorMode == ColorMode.grayscale) {
+        final gray = cv.cvtColor(working, cv.COLOR_BGR2GRAY);
+        working.dispose();
+        working = gray;
+        if (shadowRemoval > 0) {
+          final flat =
+              _flattenIlluminationChannel(working, strength: shadowRemoval);
+          working.dispose();
+          working = flat;
+        }
+        final clahe = cv.CLAHE(1.4, (8, 8));
+        final eq = clahe.apply(working);
+        working.dispose();
+        working = eq;
+      } else {
+        final gray = cv.cvtColor(working, cv.COLOR_BGR2GRAY);
+        working.dispose();
+        working = gray;
+        final bwStrength = shadowRemoval > 0 ? shadowRemoval : 0.7;
+        final flat =
+            _flattenIlluminationChannel(working, strength: bwStrength);
+        working.dispose();
+        working = flat;
+        final denoised = cv.medianBlur(working, 3);
+        working.dispose();
+        working = denoised;
+        final bw = cv.adaptiveThreshold(
+          working,
+          255,
+          cv.ADAPTIVE_THRESH_GAUSSIAN_C,
+          cv.THRESH_BINARY,
+          31,
+          12,
         );
-        blurred.dispose();
-        adjusted.dispose();
-        adjusted = sharpened;
-        sharpened = null;
+        working.dispose();
+        working = bw;
       }
-      if (colorMode == ColorMode.grayscale && shadowRemoval > 0) {
-        final gray = applyColorMode(adjusted, ColorMode.grayscale);
-        final clahe = cv.CLAHE(1.0 + shadowRemoval * 2, (8, 8));
-        normalized = clahe.apply(gray);
-        gray.dispose();
-        adjusted.dispose();
-        adjusted = normalized;
-        normalized = null;
-      } else if (colorMode != ColorMode.color) {
-        final modeAdjusted = applyColorMode(adjusted, colorMode);
-        adjusted.dispose();
-        adjusted = modeAdjusted;
+
+      // 2. Apply brightness/contrast adjustment.
+      if (brightness != 0 || contrast != 1) {
+        final bc = cv.convertScaleAbs(
+          working,
+          alpha: contrast,
+          beta: brightness,
+        );
+        working.dispose();
+        working = bc;
       }
-      return adjusted;
-    } finally {
-      normalized?.dispose();
-      sharpened?.dispose();
+
+      // 3. Apply crisp unsharp mask when requested.
+      if (sharpness > 0) {
+        final sharp = unsharpMask(
+          working,
+          amount: sharpness * 0.85,
+          sigma: 1.0,
+        );
+        working.dispose();
+        working = sharp;
+      }
+
+      return working;
+    } catch (_) {
+      working.dispose();
+      rethrow;
     }
   }
 }

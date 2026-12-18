@@ -18,8 +18,8 @@ class ExportQualitySettings {
   const ExportQualitySettings(this.jpegQuality, this.maxDimension);
 
   static const map = {
-    ExportQuality.small: ExportQualitySettings(50, 1240), // ~A4 @ 150dpi
-    ExportQuality.balanced: ExportQualitySettings(75, 1980),
+    ExportQuality.small: ExportQualitySettings(60, 1240), // ~A4 @ 150dpi
+    ExportQuality.balanced: ExportQualitySettings(85, 2480), // ~A4 @ 300dpi
     ExportQuality.best: ExportQualitySettings(95, null),
   };
 }

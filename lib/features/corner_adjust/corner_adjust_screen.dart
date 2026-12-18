@@ -464,17 +464,17 @@ class _CornerAdjustScreenState extends ConsumerState<CornerAdjustScreen> {
                 segments: const [
                   ButtonSegment(
                     value: model.ColorMode.color,
-                    label: Text('Color'),
+                    label: Text('Color', maxLines: 1, softWrap: false),
                     icon: Icon(Icons.palette_outlined),
                   ),
                   ButtonSegment(
                     value: model.ColorMode.grayscale,
-                    label: Text('Grayscale'),
+                    label: Text('Gray', maxLines: 1, softWrap: false),
                     icon: Icon(Icons.gradient_outlined),
                   ),
                   ButtonSegment(
                     value: model.ColorMode.bw,
-                    label: Text('B&W'),
+                    label: Text('B&W', maxLines: 1, softWrap: false),
                     icon: Icon(Icons.contrast),
                   ),
                 ],
