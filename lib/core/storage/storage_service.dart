@@ -178,10 +178,26 @@ class StorageService {
     await doc.save();
   }
 
+  /// Companion path for a page's untouched pre-enhancement source image,
+  /// stored alongside [imagePath] so repeated edits in ImageEnhancementScreen
+  /// do not double-compress or re-threshold an already-edited JPEG.
+  static String originalPathFor(String imagePath) {
+    final dot = imagePath.lastIndexOf('.');
+    final sep = imagePath.lastIndexOf(Platform.pathSeparator);
+    if (dot > sep) {
+      return '${imagePath.substring(0, dot)}_orig${imagePath.substring(dot)}';
+    }
+    return '${imagePath}_orig.jpg';
+  }
+
   Future<void> _deletePageFile(ScanPage page) async {
     final f = File(page.imagePath);
     if (await f.exists()) {
       await f.delete();
+    }
+    final orig = File(originalPathFor(page.imagePath));
+    if (await orig.exists()) {
+      await orig.delete();
     }
   }
 }

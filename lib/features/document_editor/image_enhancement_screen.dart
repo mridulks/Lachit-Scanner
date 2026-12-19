@@ -1,12 +1,11 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
-import 'package:opencv_dart/opencv_dart.dart' as cv;
 
-import '../../core/cv/finger_remover.dart';
-import '../../core/cv/page_dewarp.dart';
-import '../../core/cv/warp.dart';
+import '../../core/cv/cv_runner.dart';
+import '../../core/storage/storage_service.dart';
 import '../../models/page.dart';
 
 class ImageEnhancementScreen extends StatefulWidget {
@@ -19,48 +18,145 @@ class ImageEnhancementScreen extends StatefulWidget {
 }
 
 class _ImageEnhancementScreenState extends State<ImageEnhancementScreen> {
-  Uint8List? _bytes;
-  ColorMode _colorMode = ColorMode.color;
+  static const _previewMaxDim = 720;
+  static const _previewJpegQuality = 80;
+  static const _previewDebounce = Duration(milliseconds: 180);
+
+  /// Untouched pre-enhancement source (loaded from `_orig` backup if present,
+  /// otherwise from `widget.page.imagePath`).
+  Uint8List? _origBytes;
+
+  /// Base image that slider/color-mode adjustments are applied onto.
+  /// Starts equal to [_origBytes] and is updated when the user runs
+  /// "Remove fingers" or "Flatten curve".
+  Uint8List? _workingBaseBytes;
+
+  /// Downscaled OpenCV preview bytes matching the current sliders/mode.
+  Uint8List? _previewBytes;
+
+  late ColorMode _colorMode;
   double _brightness = 0;
   double _contrast = 1;
   double _shadowRemoval = 0;
   double _sharpness = 0;
+
   bool _saving = false;
   bool _applyingTool = false;
+  bool _updatingPreview = false;
+  bool _hasBackup = false;
+
+  Timer? _debounceTimer;
+  int _previewGen = 0;
+
+  String get _backupPath =>
+      StorageService.originalPathFor(widget.page.imagePath);
 
   @override
   void initState() {
     super.initState();
+    _colorMode = widget.page.colorMode;
     _load();
   }
 
+  @override
+  void dispose() {
+    _debounceTimer?.cancel();
+    super.dispose();
+  }
+
+  bool get _isIdentity =>
+      _colorMode == ColorMode.color &&
+      _brightness == 0 &&
+      _contrast == 1 &&
+      _shadowRemoval == 0 &&
+      _sharpness == 0;
+
   Future<void> _load() async {
-    final bytes = await File(widget.page.imagePath).readAsBytes();
-    if (mounted) setState(() => _bytes = bytes);
+    final backupFile = File(_backupPath);
+    final hasBackup = await backupFile.exists();
+    final sourceFile = hasBackup ? backupFile : File(widget.page.imagePath);
+    final sourceBytes = await sourceFile.readAsBytes();
+    final currentBytes = hasBackup
+        ? await File(widget.page.imagePath).readAsBytes()
+        : sourceBytes;
+    if (!mounted) return;
+    setState(() {
+      _hasBackup = hasBackup;
+      _origBytes = sourceBytes;
+      _workingBaseBytes = sourceBytes;
+      _previewBytes = currentBytes;
+    });
+    // Render a fresh downscaled preview only if the user wasn't already
+    // looking at the saved file, or keep current saved pixels until adjusted.
+  }
+
+  void _schedulePreview({bool immediate = false}) {
+    _debounceTimer?.cancel();
+    if (_workingBaseBytes == null) return;
+
+    if (immediate) {
+      _renderPreview();
+    } else {
+      _debounceTimer = Timer(_previewDebounce, _renderPreview);
+    }
+  }
+
+  Future<void> _renderPreview() async {
+    final base = _workingBaseBytes;
+    if (base == null || !mounted) return;
+    final gen = ++_previewGen;
+
+    if (_isIdentity) {
+      setState(() {
+        _previewBytes = base;
+        _updatingPreview = false;
+      });
+      return;
+    }
+
+    setState(() => _updatingPreview = true);
+    try {
+      final bytes = await CvRunner.adjustPage(
+        imageBytes: base,
+        colorMode: _colorMode,
+        brightness: _brightness,
+        contrast: _contrast,
+        shadowRemoval: _shadowRemoval,
+        sharpness: _sharpness,
+        previewMaxDim: _previewMaxDim,
+        jpegQuality: _previewJpegQuality,
+      );
+      if (!mounted || gen != _previewGen) return;
+      setState(() {
+        _previewBytes = bytes;
+        _updatingPreview = false;
+      });
+    } catch (_) {
+      if (!mounted || gen != _previewGen) return;
+      setState(() => _updatingPreview = false);
+    }
   }
 
   Future<void> _runFingerRemoval() async {
-    final bytes = _bytes;
-    if (bytes == null || _saving || _applyingTool) return;
+    final base = _workingBaseBytes;
+    if (base == null || _saving || _applyingTool) return;
     setState(() => _applyingTool = true);
-    cv.Mat? source;
-    FingerRemovalResult? res;
     try {
-      source = cv.imdecode(bytes, cv.IMREAD_COLOR);
-      res = FingerRemover.remove(source);
+      final res = await CvRunner.removeFingers(base);
+      if (!mounted) return;
       if (res.removedRegions > 0) {
-        final encoded = ImageWarper.encodeJpeg(res.image);
-        if (mounted) {
-          setState(() => _bytes = encoded.jpegBytes);
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                'Removed ${res.removedRegions} edge region(s). Tap Save to keep.',
-              ),
+        setState(() {
+          _workingBaseBytes = res.jpegBytes;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Removed ${res.removedRegions} edge region(s). Tap Save to keep.',
             ),
-          );
-        }
-      } else if (mounted) {
+          ),
+        );
+        await _renderPreview();
+      } else {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('No fingers detected along the page margins.'),
@@ -74,32 +170,28 @@ class _ImageEnhancementScreenState extends State<ImageEnhancementScreen> {
         );
       }
     } finally {
-      source?.dispose();
-      res?.image.dispose();
       if (mounted) setState(() => _applyingTool = false);
     }
   }
 
   Future<void> _runDewarp() async {
-    final bytes = _bytes;
-    if (bytes == null || _saving || _applyingTool) return;
+    final base = _workingBaseBytes;
+    if (base == null || _saving || _applyingTool) return;
     setState(() => _applyingTool = true);
-    cv.Mat? source;
-    DewarpResult? res;
     try {
-      source = cv.imdecode(bytes, cv.IMREAD_COLOR);
-      res = PageDewarper.dewarp(source);
+      final res = await CvRunner.dewarpPage(base);
+      if (!mounted) return;
       if (res.applied) {
-        final encoded = ImageWarper.encodeJpeg(res.image);
-        if (mounted) {
-          setState(() => _bytes = encoded.jpegBytes);
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('Flattened curved text lines. Tap Save to keep.'),
-            ),
-          );
-        }
-      } else if (mounted) {
+        setState(() {
+          _workingBaseBytes = res.jpegBytes;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Flattened curved text lines. Tap Save to keep.'),
+          ),
+        );
+        await _renderPreview();
+      } else {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('Page already looks flat — no curve correction needed.'),
@@ -113,10 +205,25 @@ class _ImageEnhancementScreenState extends State<ImageEnhancementScreen> {
         );
       }
     } finally {
-      source?.dispose();
-      res?.image.dispose();
       if (mounted) setState(() => _applyingTool = false);
     }
+  }
+
+  void _resetToOriginal() {
+    final orig = _origBytes;
+    if (orig == null || _saving || _applyingTool) return;
+    setState(() {
+      _workingBaseBytes = orig;
+      _colorMode = ColorMode.color;
+      _brightness = 0;
+      _contrast = 1;
+      _shadowRemoval = 0;
+      _sharpness = 0;
+      _previewBytes = orig;
+    });
+    _debounceTimer?.cancel();
+    _previewGen++;
+    if (_updatingPreview) setState(() => _updatingPreview = false);
   }
 
   void _preset(String name) {
@@ -128,52 +235,48 @@ class _ImageEnhancementScreenState extends State<ImageEnhancementScreen> {
           _contrast = 1;
           _shadowRemoval = 0;
           _sharpness = 0;
-        // case 'Clean':
-        //   _colorMode = ColorMode.grayscale;
-        //   _brightness = 4;
-        //   _contrast = 1.08;
-        //   _shadowRemoval = 0.35;
-        //   _sharpness = 0.2;
         case 'Clean':
           _colorMode = ColorMode.grayscale;
           _brightness = 35;
           _contrast = 1.3;
           _shadowRemoval = 0.35;
           _sharpness = 1.0;
-        // case 'Text':
-        //   _colorMode = ColorMode.bw;
-        //   _brightness = 0;
-        //   _contrast = 1.12;
-        //   _shadowRemoval = 0;
-        //   _sharpness = 0.25;
         case 'Text':
           _colorMode = ColorMode.bw;
           _brightness = 35;
           _contrast = 1.3;
-          _shadowRemoval = .4;
+          _shadowRemoval = 0.4;
           _sharpness = 1.0;
       }
     });
+    _schedulePreview(immediate: true);
   }
 
   Future<void> _save() async {
-    final bytes = _bytes;
-    if (bytes == null || _saving) return;
+    final base = _workingBaseBytes;
+    final orig = _origBytes;
+    if (base == null || orig == null || _saving) return;
     setState(() => _saving = true);
-    cv.Mat? source;
-    cv.Mat? adjusted;
+    _debounceTimer?.cancel();
     try {
-      source = cv.imdecode(bytes, cv.IMREAD_COLOR);
-      adjusted = ImageWarper.adjustPage(
-        source,
-        colorMode: _colorMode,
-        brightness: _brightness,
-        contrast: _contrast,
-        shadowRemoval: _shadowRemoval,
-        sharpness: _sharpness,
-      );
-      final result = ImageWarper.encodeJpeg(adjusted);
-      await File(widget.page.imagePath).writeAsBytes(result.jpegBytes);
+      // Preserve the untouched pre-enhancement image once so subsequent
+      // visits to Enhance never stack lossy JPEG round-trips.
+      final backupFile = File(_backupPath);
+      if (!await backupFile.exists()) {
+        await backupFile.writeAsBytes(orig);
+      }
+
+      final resultBytes = _isIdentity
+          ? base
+          : await CvRunner.adjustPage(
+              imageBytes: base,
+              colorMode: _colorMode,
+              brightness: _brightness,
+              contrast: _contrast,
+              shadowRemoval: _shadowRemoval,
+              sharpness: _sharpness,
+            );
+      await File(widget.page.imagePath).writeAsBytes(resultBytes);
       widget.page.colorMode = _colorMode;
       await widget.page.save();
       if (mounted) Navigator.of(context).pop(true);
@@ -184,53 +287,35 @@ class _ImageEnhancementScreenState extends State<ImageEnhancementScreen> {
         );
       }
     } finally {
-      source?.dispose();
-      adjusted?.dispose();
       if (mounted) setState(() => _saving = false);
     }
   }
 
-  ColorFilter _previewFilter() {
-    final value = (_contrast - 1) * 128;
-    final brightness = _brightness;
-    return ColorFilter.matrix([
-      _contrast,
-      0,
-      0,
-      0,
-      value + brightness,
-      0,
-      _contrast,
-      0,
-      0,
-      value + brightness,
-      0,
-      0,
-      _contrast,
-      0,
-      value + brightness,
-      0,
-      0,
-      0,
-      1,
-      0,
-    ]);
-  }
-
   @override
   Widget build(BuildContext context) {
-    final bytes = _bytes;
+    final previewBytes = _previewBytes;
     return Scaffold(
       appBar: AppBar(
         title: const Text('Enhance page'),
         actions: [
+          if (_hasBackup || !_isIdentity || _workingBaseBytes != _origBytes)
+            TextButton(
+              onPressed: _saving || _applyingTool ? null : _resetToOriginal,
+              child: const Text('Reset'),
+            ),
           TextButton(
-            onPressed: _saving ? null : _save,
-            child: const Text('Save'),
+            onPressed: _saving || _applyingTool ? null : _save,
+            child: _saving
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Text('Save'),
           ),
         ],
       ),
-      body: bytes == null
+      body: previewBytes == null
           ? const Center(child: CircularProgressIndicator())
           : Scrollbar(
               thumbVisibility: true,
@@ -251,9 +336,22 @@ class _ImageEnhancementScreenState extends State<ImageEnhancementScreen> {
                       ),
                       child: ClipRRect(
                         borderRadius: BorderRadius.circular(8),
-                        child: ColorFiltered(
-                          colorFilter: _previewFilter(),
-                          child: Image.memory(bytes, fit: BoxFit.contain),
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            Image.memory(
+                              previewBytes,
+                              fit: BoxFit.contain,
+                              gaplessPlayback: true,
+                            ),
+                            if (_updatingPreview || _applyingTool)
+                              const Positioned(
+                                top: 0,
+                                left: 0,
+                                right: 0,
+                                child: LinearProgressIndicator(minHeight: 3),
+                              ),
+                          ],
                         ),
                       ),
                     ),
@@ -287,14 +385,14 @@ class _ImageEnhancementScreenState extends State<ImageEnhancementScreen> {
                     children: [
                       for (final preset in ['Original', 'Clean', 'Text'])
                         OutlinedButton(
-                          onPressed: () => _preset(preset),
+                          onPressed: _applyingTool ? null : () => _preset(preset),
                           child: Text(preset),
                         ),
                     ],
                   ),
                   const SizedBox(height: 8),
                   const Text(
-                    'Tips: Adjust Brightness and Contrast in the sliders for desired result.',
+                    'Preview uses real OpenCV processing. Edits are non-destructive — Reset restores the untouched page.',
                     style: TextStyle(
                       fontStyle: FontStyle.italic,
                       color: Colors.black54,
@@ -358,6 +456,7 @@ class _ImageEnhancementScreenState extends State<ImageEnhancementScreen> {
                           _sharpness = 0;
                         }
                       });
+                      _schedulePreview(immediate: true);
                     },
                   ),
                   const SizedBox(height: 14),
@@ -366,28 +465,40 @@ class _ImageEnhancementScreenState extends State<ImageEnhancementScreen> {
                     _brightness,
                     -40,
                     40,
-                    (value) => setState(() => _brightness = value),
+                    (value) {
+                      setState(() => _brightness = value);
+                      _schedulePreview();
+                    },
                   ),
                   _slider(
                     'Contrast',
                     _contrast,
                     0.7,
                     1.5,
-                    (value) => setState(() => _contrast = value),
+                    (value) {
+                      setState(() => _contrast = value);
+                      _schedulePreview();
+                    },
                   ),
                   _slider(
                     'Shadow removal',
                     _shadowRemoval,
                     0,
                     1,
-                    (value) => setState(() => _shadowRemoval = value),
+                    (value) {
+                      setState(() => _shadowRemoval = value);
+                      _schedulePreview();
+                    },
                   ),
                   _slider(
                     'Sharpness',
                     _sharpness,
                     0,
                     1,
-                    (value) => setState(() => _sharpness = value),
+                    (value) {
+                      setState(() => _sharpness = value);
+                      _schedulePreview();
+                    },
                   ),
                 ],
               ),

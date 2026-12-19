@@ -8,10 +8,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:opencv_dart/opencv_dart.dart' as cv;
-
-import '../../core/cv/page_dewarp.dart';
-import '../../core/cv/warp.dart';
+import '../../core/cv/cv_runner.dart';
 import '../../core/providers.dart';
 import '../../models/document.dart';
 import '../../models/page.dart';
@@ -95,16 +92,12 @@ class _PageViewerScreenState extends ConsumerState<PageViewerScreen> {
   Future<void> _dewarpPage() async {
     if (_busy) return;
     setState(() => _busy = true);
-    cv.Mat? source;
-    DewarpResult? res;
     try {
       final file = File(widget.page.imagePath);
       final bytes = await file.readAsBytes();
-      source = cv.imdecode(bytes, cv.IMREAD_COLOR);
-      res = PageDewarper.dewarp(source);
+      final res = await CvRunner.dewarpPage(bytes);
       if (res.applied) {
-        final encoded = ImageWarper.encodeJpeg(res.image);
-        await file.writeAsBytes(encoded.jpegBytes);
+        await file.writeAsBytes(res.jpegBytes);
         _refreshImage();
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -125,8 +118,6 @@ class _PageViewerScreenState extends ConsumerState<PageViewerScreen> {
         );
       }
     } finally {
-      source?.dispose();
-      res?.image.dispose();
       if (mounted) setState(() => _busy = false);
     }
   }

@@ -16,9 +16,8 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../core/cv/book_processor.dart';
-import '../../core/cv/book_detector.dart';
 import '../../core/cv/book_geometry.dart';
+import '../../core/cv/cv_runner.dart';
 import '../../core/cv/edge_detector.dart';
 import '../../core/cv/warp.dart';
 import '../../core/providers.dart';
@@ -86,21 +85,17 @@ class _CornerAdjustScreenState extends ConsumerState<CornerAdjustScreen> {
 
     DetectedQuad? quad;
     try {
-      // Books are detected by their dedicated detector. It currently uses
-      // the established contour scorer internally, but returns book-specific
-      // geometry so its implementation can evolve independently.
+      // Run detection off the UI thread so the spinner stays smooth.
       if (widget.scanKind == ScanKind.book) {
-        final book = BookDetector.detect(bytes);
-        quad = book == null
-            ? null
-            : DetectedQuad(book.outerBoundary, book.confidence);
+        quad = await CvRunner.detectBookOuter(bytes);
       } else {
-        quad = EdgeDetector.detect(bytes);
+        quad = await CvRunner.detectDocument(bytes);
       }
     } catch (_) {
       quad = null; // fall through to manual fallback quad below
     }
 
+    if (!mounted) return;
     setState(() {
       _bytes = bytes;
       _decoded = frame.image;
@@ -239,7 +234,7 @@ class _CornerAdjustScreenState extends ConsumerState<CornerAdjustScreen> {
 
       if (widget.scanKind == ScanKind.book) {
         if (widget.bookScanMode == BookScanMode.singlePage) {
-          final result = ImageWarper.warpAndEnhance(
+          final result = await CvRunner.warpAndEnhance(
             imageBytes: _bytes!,
             corners: _corners!,
             colorMode: _colorMode,
@@ -266,24 +261,11 @@ class _CornerAdjustScreenState extends ConsumerState<CornerAdjustScreen> {
           );
           return;
         }
-        final spread = BookProcessor.flattenSpread(
-          imageBytes: _bytes!,
-          outerCorners: _corners!,
-        );
         if (useCenteredGutter) {
-          final (rawWidth, rawHeight) =
-              ImageWarper.outputSizeForQuad(_corners!);
-          final rotated = rawHeight > rawWidth;
-          final gutter = GutterPath.fromImagePoints(
-            imagePoints: _gutterImageControls!,
-            corners: _corners!,
-            width: spread.width.toDouble(),
-            height: spread.height.toDouble(),
-            rotated: rotated,
-          );
-          final split = BookProcessor.splitAndWarpPath(
-            spread: spread,
-            gutter: gutter,
+          final split = await CvRunner.flattenAndSplitBook(
+            imageBytes: _bytes!,
+            outerCorners: _corners!,
+            gutterImagePoints: _gutterImageControls!,
             colorMode: _colorMode,
           );
           final docDir = await storage.documentDir(doc.id);
@@ -321,7 +303,7 @@ class _CornerAdjustScreenState extends ConsumerState<CornerAdjustScreen> {
       }
 
       final docDir = await storage.documentDir(doc.id);
-      final result = ImageWarper.warpAndEnhance(
+      final result = await CvRunner.warpAndEnhance(
         imageBytes: _bytes!,
         corners: _corners!,
         colorMode: _colorMode,

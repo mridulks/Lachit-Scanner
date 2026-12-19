@@ -156,4 +156,99 @@ class BookProcessor {
       rightEnhanced.dispose();
     }
   }
+
+  /// Fast single-pass entry point for direct two-page splitting from the
+  /// CornerAdjustScreen. Keeps the flattened spread in memory as a `cv.Mat`
+  /// instead of doing 1–2 slow lossless PNG encode/decode round-trips.
+  static BookSplitResult flattenAndSplitDirect({
+    required Uint8List imageBytes,
+    required List<Point<double>> outerCorners,
+    required List<Point<double>> gutterImagePoints,
+    required ColorMode colorMode,
+    bool dewarp = false,
+    bool removeFingers = true,
+  }) {
+    final src = cv.imdecode(imageBytes, cv.IMREAD_COLOR);
+    cv.Mat warped = cv.Mat.empty();
+    cv.Mat spreadMat = cv.Mat.empty();
+    cv.Mat leftWarped = cv.Mat.empty();
+    cv.Mat rightWarped = cv.Mat.empty();
+    cv.Mat leftWorking = cv.Mat.empty();
+    cv.Mat rightWorking = cv.Mat.empty();
+    cv.Mat leftEnhanced = cv.Mat.empty();
+    cv.Mat rightEnhanced = cv.Mat.empty();
+    try {
+      warped = ImageWarper.warpMatToQuadFlat(src, outerCorners);
+      final rotated = warped.rows > warped.cols;
+      if (rotated) {
+        spreadMat = cv.rotate(warped, cv.ROTATE_90_COUNTERCLOCKWISE);
+      } else {
+        spreadMat = warped;
+        warped = cv.Mat.empty();
+      }
+
+      final w = spreadMat.cols.toDouble();
+      final h = spreadMat.rows.toDouble();
+      final gutter = GutterPath.fromImagePoints(
+        imagePoints: gutterImagePoints,
+        corners: outerCorners,
+        width: w,
+        height: h,
+        rotated: rotated,
+      );
+
+      final leftQuad = [
+        const Point(0.0, 0.0),
+        Point(gutter.xAt(0), 0.0),
+        Point(gutter.xAt(h), h),
+        Point(0.0, h),
+      ];
+      final rightQuad = [
+        Point(gutter.xAt(0), 0.0),
+        Point(w, 0.0),
+        Point(w, h),
+        Point(gutter.xAt(h), h),
+      ];
+
+      leftWarped = ImageWarper.warpMatToQuadFlat(spreadMat, leftQuad);
+      rightWarped = ImageWarper.warpMatToQuadFlat(spreadMat, rightQuad);
+
+      if (removeFingers) {
+        leftWorking = FingerRemover.remove(leftWarped).image;
+        rightWorking = FingerRemover.remove(rightWarped).image;
+      } else {
+        leftWorking = leftWarped;
+        rightWorking = rightWarped;
+        leftWarped = cv.Mat.empty();
+        rightWarped = cv.Mat.empty();
+      }
+
+      if (dewarp) {
+        final ld = PageDewarper.dewarp(leftWorking).image;
+        leftWorking.dispose();
+        leftWorking = ld;
+        final rd = PageDewarper.dewarp(rightWorking).image;
+        rightWorking.dispose();
+        rightWorking = rd;
+      }
+
+      leftEnhanced = ImageWarper.applyColorMode(leftWorking, colorMode);
+      rightEnhanced = ImageWarper.applyColorMode(rightWorking, colorMode);
+
+      return BookSplitResult(
+        ImageWarper.encodeJpeg(leftEnhanced),
+        ImageWarper.encodeJpeg(rightEnhanced),
+      );
+    } finally {
+      src.dispose();
+      warped.dispose();
+      spreadMat.dispose();
+      leftWarped.dispose();
+      rightWarped.dispose();
+      leftWorking.dispose();
+      rightWorking.dispose();
+      leftEnhanced.dispose();
+      rightEnhanced.dispose();
+    }
+  }
 }

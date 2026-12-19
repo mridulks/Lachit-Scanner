@@ -7,7 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/cv/book_geometry.dart';
-import '../../core/cv/book_processor.dart';
+import '../../core/cv/cv_runner.dart';
 import '../../core/cv/gutter_detector.dart';
 import '../../core/cv/warp.dart';
 import '../../core/providers.dart';
@@ -54,7 +54,7 @@ class _GutterAdjustScreenState extends ConsumerState<GutterAdjustScreen> {
     final frame = await codec.getNextFrame();
     GutterDetection? detection;
     try {
-      detection = GutterDetector.detect(_spread.jpegBytes);
+      detection = await CvRunner.detectGutter(_spread.jpegBytes);
     } catch (_) {
       // A manual centred path is always available if OpenCV cannot analyse a
       // particular device/image format.
@@ -131,7 +131,7 @@ class _GutterAdjustScreenState extends ConsumerState<GutterAdjustScreen> {
 
   Future<void> _flipPages() async {
     setState(() => _decoded = null);
-    _spread = ImageWarper.rotate180(_spread);
+    _spread = await CvRunner.rotate180(_spread);
     await _load();
   }
 
@@ -139,9 +139,9 @@ class _GutterAdjustScreenState extends ConsumerState<GutterAdjustScreen> {
     if (_gutter == null || _saving) return;
     setState(() => _saving = true);
     try {
-      final split = BookProcessor.splitAndWarpPath(
+      final split = await CvRunner.splitAndWarpPath(
         spread: _spread,
-        gutter: _gutter!,
+        gutterPoints: _gutter!.points,
         colorMode: widget.colorMode,
       );
       final storage = ref.read(storageProvider);
