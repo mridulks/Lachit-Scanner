@@ -1,85 +1,68 @@
-flutter clean && flutter pub get
-flutter build apk --debug --no-pub
+# Lachit Scanner — V3 (`1.0.0+3`)
 
+Free, 100% offline, no-watermark, no-account document and book scanner built with Flutter for Android and iOS. Everything is processed and stored locally on device — the app never requests `INTERNET` permission or uses cloud services.
 
-# Lachit Scanner — Phase 1
+## Features in V3
 
-Free, offline, no-watermark document scanner. Phase 1 scope (per the design
-doc, §8): camera preview → static edge detection + manual corner adjust →
-perspective warp → Color/Grayscale/B&W → save as a local document →
-single- or multi-page PDF/JPEG export. No Book Mode yet (that's Phase 4).
+- **Document & Book Scanning**
+  - **Document Mode**: single-page capture with multi-cue edge detection (`EdgeDetector`) and 8-handle manual corner/edge adjustment (`CornerAdjustScreen`).
+  - **Book Mode**: single-page and two-page spread scanning with portrait-locked UI and automatic viewfinder orientation cue rotation.
+  - **Two-Page Book Splitting**: fast single-pass in-memory spread flattening and gutter splitting (`BookProcessor.flattenAndSplitDirect`) with draggable gutter guides.
+  - **Camera Controls**: `ResolutionPreset.max` (with fallback to `veryHigh`), auto focus/exposure, tap-to-focus indicator, and flash toggle.
+- **Image Enhancement & Cleanup**
+  - **Color / Grayscale / B&W Modes**: cubic perspective warp (`INTER_CUBIC` + `BORDER_REPLICATE`), CIE LAB illumination/shadow flattening, CLAHE grayscale polish, adaptive B&W thresholding, and crisp unsharp masking.
+  - **Non-Destructive Editing & Real Preview**: `ImageEnhancementScreen` saves an untouched `_orig` backup copy alongside each page, renders a debounced downscaled OpenCV preview as you adjust sliders or modes, and includes a **Reset** button.
+  - **Finger Removal**: relative-to-paper YCrCb margin detection with widened dilation and feathered paper-color blending to clear fingers and their contact-shadow halo.
+  - **Spine Curve Dewarping (On-Demand)**: horizontal ribbon baseline quadratic dewarping available from both the full-page viewer and **Enhance page**.
+  - **Erase to Paper Brush**: manual touch-up screen (`EraseBrushScreen`) that auto-samples the page's natural paper color (plus an eyedropper **Pick paper** tool, brush size slider, Undo, and Clear all) to cover leftover marks or smudges.
+- **Performance**
+  - All heavy OpenCV operations run off the UI thread in background isolates through `CvRunner` (`Isolate.run()`).
+- **Library, Viewer & Export**
+  - Local Hive storage (`StorageService`) with document renaming, batch selection, multi-page reordering, rotation, retake/replace, crop, and markup.
+  - **Full-Page Viewer Controls**: quick bottom action bar for Enhance, Dewarp, Crop, Markup, and Share with live image refresh.
+  - **Statistics**: accessible from the Home screen 3-dot menu (below *Tips for better scanning*), showing books scanned, documents scanned, and total pages.
+  - **Export**: single- or multi-page PDF and JPEG export (`ExportQuality.balanced` / `small` / `best`) and native share sheet support.
 
-## Getting this running on your machine
-
-This code was written in a sandbox with **no network access to pub.dev**,
-so nothing here has been `pub get`'d, compiled, or run. Before you start:
+## Building & Running
 
 ```bash
-flutter create --org com.yourname lachit_scanner
-# then copy lib/ and pubspec.yaml from this project into it, replacing
-# the generated ones, OR just `flutter create .` in this folder to
-# generate the android/ and ios/ platform folders around the existing lib/.
 flutter pub get
+flutter analyze
+flutter run
 ```
 
-### Things most likely to need a small fix on first `pub get` / `flutter run`
+For a release/debug APK:
 
-1. **`opencv_dart` API surface** (`lib/core/cv/edge_detector.dart`,
-   `lib/core/cv/warp.dart`). This package's method names/signatures shift
-   between versions faster than most Flutter packages. The *algorithm* is
-   correct and matches the design doc exactly — if a call doesn't compile,
-   check `opencv_dart`'s example app (in your pub cache after `pub get`,
-   or on its GitHub) for the current exact syntax for `findContours`,
-   `approxPolyDP`, `getPerspectiveTransform`, and `CLAHE` in the version
-   that resolves. These are typically 1:1 renames, not logic changes.
-2. **Hive adapters are hand-written**, not `build_runner`-generated
-   (`lib/models/page.g.dart`, `lib/models/document.g.dart`), since
-   build_runner needs pub.dev too. They're correct for the current model
-   shape. If you add/remove a `@HiveField`, either run
-   `dart run build_runner build --delete-conflicting-outputs` yourself, or
-   hand-edit the `.g.dart` file the same way — it's a small, boring format.
-3. **Retake is a known Phase 1 gap.** `DocumentEditorScreen._retake()`
-   expects `ScannerScreen` to pop with a captured file path, but
-   `ScannerScreen` currently always pushes forward into `CornerAdjustScreen`
-   and creates/appends a new page. Wire this up by giving `ScannerScreen`
-   an optional `replacePageId` param that, on confirm, calls
-   `StorageService.replacePageImage()` instead of `addPage()`. Left as a
-   follow-up rather than guessed at, since it's a UX decision (should
-   retake re-run corner adjust too? almost certainly yes) worth you
-   confirming.
-
-## Required platform permissions
-
-**Android** — add to `android/app/src/main/AndroidManifest.xml`, inside `<manifest>`:
-```xml
-<uses-permission android:name="android.permission.CAMERA" />
-<uses-feature android:name="android.hardware.camera" android:required="true" />
-```
-No `INTERNET` permission — deliberately never requested (design doc §5).
-
-**iOS** — add to `ios/Runner/Info.plist`:
-```xml
-<key>NSCameraUsageDescription</key>
-<string>Lachit Scanner needs the camera to scan documents.</string>
+```bash
+flutter build apk --debug
 ```
 
-## What's deliberately NOT in Phase 1
+### Dependencies & Compatibility Notes
 
-- Live frame-stream auto-capture (Phase 2) — capture is currently manual
-  tap-to-shoot, then single-shot detection on the still.
-- Book Mode / gutter detection (Phase 4).
-- Reorder/rotate/retake polish beyond the basics wired here (Phase 3 hardens
-  these; the plumbing already exists in `StorageService`).
-- OCR (Phase 6, stretch, offline-only if added at all per the design doc).
+Packages are intentionally pinned on compatible major versions (`opencv_dart: ^1.4.5`, `dartcv4: 1.1.8`, `camera: ^0.11.0+2`, `flutter_riverpod: ^2.5.1`, `hive: ^2.2.3`, `share_plus: ^10.1.2`, `gal: ^2.3.3`). Avoid upgrading major versions without migrating the corresponding API calls.
 
-## Project layout
+- **Android**: `android/build.gradle.kts` sets `compileSdkVersion(36)` across subprojects and adds `androidx.concurrent:concurrent-futures:1.2.0` to `:camera_android_camerax`.
+- **iOS**: `ios/Runner/Info.plist` includes `NSCameraUsageDescription` and uses the display name `Lachit Scanner`.
+- **No `INTERNET` permission**: deliberately omitted from `AndroidManifest.xml` to preserve strict offline privacy.
 
-Matches the design doc's §7 structure exactly:
+## Project Layout
 
-```
+```text
 lib/
- ├─ core/{cv,storage,export}/
- ├─ features/{scanner,corner_adjust,document_editor,export,home}/
- ├─ models/
+ ├─ core/
+ │   ├─ cv/        # cv_runner, edge_detector, book_detector, book_processor,
+ │   │             # gutter_detector, finger_remover, page_dewarp, warp
+ │   ├─ export/    # pdf_export, image_export
+ │   ├─ storage/   # storage_service (Hive + local files + _orig backups)
+ │   ├─ providers.dart
+ │   └─ scan_kind.dart
+ ├─ features/
+ │   ├─ home/            # Library list, 3-dot menu, Statistics dialog
+ │   ├─ scanner/         # Camera viewfinder, orientation cues, tap-to-focus
+ │   ├─ corner_adjust/   # 8-handle quad & gutter guide editor
+ │   ├─ gutter_adjust/   # Post-flatten gutter review & 180° flip
+ │   ├─ document_editor/ # Page list, viewer, enhance, erase brush, crop, markup
+ │   └─ export/          # PDF & JPEG export screen
+ ├─ models/        # ScanDocument, ScanPage & Hive adapters
  └─ main.dart
 ```
