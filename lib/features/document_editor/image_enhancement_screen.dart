@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import '../../core/cv/cv_runner.dart';
 import '../../core/storage/storage_service.dart';
 import '../../models/page.dart';
+import 'erase_brush_screen.dart';
 
 class ImageEnhancementScreen extends StatefulWidget {
   final ScanPage page;
@@ -209,6 +210,26 @@ class _ImageEnhancementScreenState extends State<ImageEnhancementScreen> {
     }
   }
 
+  Future<void> _openEraseBrush() async {
+    final base = _workingBaseBytes;
+    if (base == null || _saving || _applyingTool) return;
+    final edited = await Navigator.of(context).push<Uint8List>(
+      MaterialPageRoute(
+        builder: (_) => EraseBrushScreen(imageBytes: base),
+      ),
+    );
+    if (edited == null || !mounted) return;
+    setState(() {
+      _workingBaseBytes = edited;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Brush edits applied. Tap Save to keep.'),
+      ),
+    );
+    await _renderPreview();
+  }
+
   void _resetToOriginal() {
     final orig = _origBytes;
     if (orig == null || _saving || _applyingTool) return;
@@ -373,6 +394,11 @@ class _ImageEnhancementScreenState extends State<ImageEnhancementScreen> {
                         onPressed: _applyingTool ? null : _runDewarp,
                         icon: const Icon(Icons.straighten, size: 18),
                         label: const Text('Flatten curve'),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: _applyingTool ? null : _openEraseBrush,
+                        icon: const Icon(Icons.cleaning_services, size: 18),
+                        label: const Text('Erase brush'),
                       ),
                     ],
                   ),

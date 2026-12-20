@@ -185,10 +185,11 @@ class FingerRemover {
         return FingerRemovalResult(input.clone(), 0);
       }
 
-      // Dilate slightly and create a soft float feather mask [0..1] on the
-      // downscaled grid so the replacement blends seamlessly into paper.
-      final dilated = _dilateMask(keepMask, smallW, smallH, radius: 3);
-      final softMask = _boxBlurMask(dilated, smallW, smallH, radius: 4);
+      // Dilate generously to swallow the faint contact shadow halo around
+      // removed fingertips, then softly feather [0..1] on the downscaled grid
+      // so the paper fill blends smoothly into the surrounding margin.
+      final dilated = _dilateMask(keepMask, smallW, smallH, radius: 6);
+      final softMask = _boxBlurMask(dilated, smallW, smallH, radius: 5);
 
       // Compute the tight bounding box of non-zero mask pixels so we only
       // touch that tiny patch at full resolution instead of all ~9MP.
