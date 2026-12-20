@@ -19,6 +19,7 @@ enum _MenuAction {
   lightTheme,
   darkTheme,
   tips,
+  statistics,
   versionInfo,
   developerInfo,
 }
@@ -326,6 +327,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 case _MenuAction.tips:
                   _showTipsDialog();
                   break;
+                case _MenuAction.statistics:
+                  _showStatisticsDialog(docs);
+                  break;
                 case _MenuAction.versionInfo:
                   // No-op: this row is enabled: false below (informational
                   // only), so it's never actually selectable — kept here
@@ -381,6 +385,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     Icon(Icons.tips_and_updates_rounded),
                     SizedBox(width: 12),
                     Text('Tips for better scanning'),
+                  ],
+                ),
+              ),
+              const PopupMenuItem(
+                value: _MenuAction.statistics,
+                child: Row(
+                  children: [
+                    Icon(Icons.bar_chart_rounded),
+                    SizedBox(width: 12),
+                    Text('Statistics'),
                   ],
                 ),
               ),
@@ -698,6 +712,61 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
   }
 
+  Future<void> _showStatisticsDialog(List<ScanDocument> docs) async {
+    final storage = ref.read(storageProvider);
+    var bookCount = 0;
+    var documentCount = 0;
+    var totalPages = 0;
+
+    for (final doc in docs) {
+      final pages = storage.pagesFor(doc);
+      totalPages += pages.length;
+      final isBook = pages.any(
+        (p) => p.sourceMode != PageSourceMode.document,
+      );
+      if (isBook) {
+        bookCount++;
+      } else {
+        documentCount++;
+      }
+    }
+
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Statistics'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _StatRow(
+              icon: Icons.menu_book_rounded,
+              label: 'Books scanned',
+              value: '$bookCount',
+            ),
+            const SizedBox(height: 12),
+            _StatRow(
+              icon: Icons.description_rounded,
+              label: 'Documents scanned',
+              value: '$documentCount',
+            ),
+            const SizedBox(height: 12),
+            _StatRow(
+              icon: Icons.auto_stories_outlined,
+              label: 'Total pages',
+              value: '$totalPages',
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _showDeveloperDialog() async {
     await showDialog<void>(
       context: context,
@@ -849,6 +918,41 @@ class _RenameDialogState extends State<_RenameDialog> {
         FilledButton(
           onPressed: () => Navigator.pop(context, _controller.text),
           child: const Text('Save'),
+        ),
+      ],
+    );
+  }
+}
+
+class _StatRow extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final String value;
+
+  const _StatRow({
+    required this.icon,
+    required this.label,
+    required this.value,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Row(
+      children: [
+        Icon(icon, size: 22, color: scheme.primary),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Text(
+            label,
+            style: Theme.of(context).textTheme.bodyLarge,
+          ),
+        ),
+        Text(
+          value,
+          style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
         ),
       ],
     );
