@@ -1,19 +1,17 @@
-// Scanner screen: live camera preview, tap-to-capture, then run static
-// (single-shot) edge detection on the captured frame before handing off
-// to the corner-adjust screen.
-//
-// Keeps the app UI rock-solid in portrait (like native camera apps) while
-// reading the camera plugin's hardware deviceOrientation stream so rotating
-// the phone sideways for a two-page book spread smoothly rotates only the
-// viewfinder icons, hint pill, and framing guide — never jarring OS screen
-// rotation or misaligned shutter buttons.
+// Scanner screen: live camera preview with offline smoothed border tracking,
+// tap-to-capture, and portrait-locked UI whose cues rotate smoothly with the
+// phone's hardware orientation.
 
 import 'dart:io';
+import 'dart:math';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/cv/book_detector.dart';
+import '../../core/cv/edge_detector.dart';
+import '../../core/cv/live_quad_detector.dart';
 import '../../core/scan_kind.dart';
 import '../corner_adjust/corner_adjust_screen.dart';
 
@@ -32,10 +30,21 @@ class ScannerScreen extends StatefulWidget {
 }
 
 class _ScannerScreenState extends State<ScannerScreen> {
+  static const _streamInterval = Duration(milliseconds: 220);
+
   CameraController? _controller;
   Future<void>? _initFuture;
   bool _capturing = false;
+  bool _popping = false;
   bool _changingFlash = false;
+  bool _streaming = false;
+  bool _detectingFrame = false;
+  DateTime _lastFrameAt = DateTime.fromMillisecondsSinceEpoch(0);
+  int _sensorOrientation = 90;
+
+  final QuadSmoother _quadSmoother = QuadSmoother();
+  NormalizedQuad? _liveQuad;
+
   FlashMode _flashMode = FlashMode.auto;
   DeviceOrientation _deviceOrientation = DeviceOrientation.portraitUp;
   Offset? _focusRingOffset;
@@ -44,8 +53,6 @@ class _ScannerScreenState extends State<ScannerScreen> {
   @override
   void initState() {
     super.initState();
-    // Keep the app chrome locked in portrait so rotating the phone sideways
-    // for wide two-page spreads never flips or clips the shutter UI.
     SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]);
     _setup();
   }
@@ -66,6 +73,10 @@ class _ScannerScreenState extends State<ScannerScreen> {
         (c) => c.lensDirection == CameraLensDirection.back,
         orElse: () => cameras.first,
       );
+      _sensorOrientation = back.sensorOrientation;
+
+      final imageFormat =
+          Platform.isIOS ? ImageFormatGroup.bgra8888 : ImageFormatGroup.yuv420;
 
       // Prefer the sensor's full resolution for crisp text detail; fall
       // back to veryHigh on devices that fail to initialize max preset.
@@ -79,7 +90,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
           back,
           preset,
           enableAudio: false,
-          imageFormatGroup: ImageFormatGroup.jpeg,
+          imageFormatGroup: imageFormat,
         );
         try {
           _initFuture = candidate.initialize();
@@ -101,36 +112,103 @@ class _ScannerScreenState extends State<ScannerScreen> {
 
       try {
         await _controller!.setFlashMode(_flashMode);
-      } catch (_) {
-        // Some cameras do not expose a flash; the preview remains usable.
-      }
+      } catch (_) {}
       try {
         await _controller!.setFocusMode(FocusMode.auto);
-      } catch (_) {
-        // Device does not allow explicit focus-mode selection.
-      }
+      } catch (_) {}
       try {
         await _controller!.setExposureMode(ExposureMode.auto);
-      } catch (_) {
-        // Device does not allow explicit exposure-mode selection.
-      }
+      } catch (_) {}
       try {
         await _controller!.unlockCaptureOrientation();
-      } catch (_) {
-        // Some platforms do not support unlocking capture orientation.
-      }
+      } catch (_) {}
+
+      await _startLiveDetection();
       if (mounted) setState(() {});
     } catch (e) {
       setState(() => _error = 'Camera unavailable: $e');
     }
   }
 
+  Future<void> _startLiveDetection({int attempt = 0}) async {
+    final controller = _controller;
+    if (controller == null ||
+        !controller.value.isInitialized ||
+        _streaming ||
+        _capturing ||
+        _popping) {
+      return;
+    }
+    _detectingFrame = false;
+    try {
+      if (!controller.value.isStreamingImages) {
+        await controller.startImageStream(_onCameraFrame);
+      }
+      _streaming = true;
+    } catch (_) {
+      _streaming = false;
+      // CameraX can take a moment to release the previous analyzer surface
+      // after pressing Back or switching quickly to a new page. Retry with a
+      // short backoff instead of permanently disabling live preview.
+      const delaysMs = [250, 500, 800];
+      if (attempt < delaysMs.length && mounted && !_capturing && !_popping) {
+        await Future<void>.delayed(Duration(milliseconds: delaysMs[attempt]));
+        await _startLiveDetection(attempt: attempt + 1);
+      }
+    }
+  }
+
+  Future<void> _stopLiveDetection() async {
+    final controller = _controller;
+    _streaming = false;
+    _detectingFrame = false;
+    if (controller == null) return;
+    try {
+      if (controller.value.isStreamingImages) {
+        await controller.stopImageStream();
+      }
+    } catch (_) {}
+  }
+
+  void _onCameraFrame(CameraImage image) {
+    if (!_streaming || _capturing || _detectingFrame || !mounted) return;
+    final now = DateTime.now();
+    if (now.difference(_lastFrameAt) < _streamInterval) return;
+    _lastFrameAt = now;
+
+    final isBgra = image.format.group == ImageFormatGroup.bgra8888;
+    final packet = LiveQuadDetector.packFrame(
+      planes: [for (final p in image.planes) p.bytes],
+      bytesPerRow: [for (final p in image.planes) p.bytesPerRow],
+      bytesPerPixel: [for (final p in image.planes) p.bytesPerPixel],
+      rawWidth: image.width,
+      rawHeight: image.height,
+      sensorOrientation: _sensorOrientation,
+      isBgra: isBgra,
+      minAreaFraction: widget.scanKind == ScanKind.book
+          ? BookDetector.minAreaFraction
+          : EdgeDetector.minAreaFraction,
+    );
+    if (packet == null) return;
+
+    _detectingFrame = true;
+    LiveQuadDetector.detectNormalized(packet).then((corners) {
+      if (!mounted || !_streaming || _capturing) return;
+      final smoothed = _quadSmoother.update(corners);
+      if (smoothed != _liveQuad) {
+        setState(() => _liveQuad = smoothed);
+      }
+    }).catchError((_) {
+      // Ignore individual frame analysis errors safely.
+    }).whenComplete(() {
+      _detectingFrame = false;
+    });
+  }
+
   bool get _isHeldLandscape =>
       _deviceOrientation == DeviceOrientation.landscapeLeft ||
       _deviceOrientation == DeviceOrientation.landscapeRight;
 
-  /// Turns (in 90° steps) to rotate icons and hint pill so they stay
-  /// upright relative to how the user is holding the phone.
   double get _uiTurns => switch (_deviceOrientation) {
         DeviceOrientation.landscapeLeft => 0.25,
         DeviceOrientation.landscapeRight => -0.25,
@@ -161,9 +239,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
       await controller.setFocusPoint(point);
       await controller.setExposurePoint(point);
       await controller.setFocusMode(FocusMode.auto);
-    } catch (_) {
-      // Ignore on cameras that don't support manual focus/exposure points.
-    }
+    } catch (_) {}
 
     Future.delayed(const Duration(milliseconds: 900), () {
       if (mounted && _focusRingOffset == local) {
@@ -176,6 +252,9 @@ class _ScannerScreenState extends State<ScannerScreen> {
     if (_controller == null || _capturing || _changingFlash) return;
     setState(() => _capturing = true);
     try {
+      // Stop the live stream before takePicture() so strict Android CameraX
+      // drivers never contend between ImageAnalysis and ImageCapture.
+      await _stopLiveDetection();
       final file = await _controller!.takePicture();
       if (!mounted) return;
       await Navigator.of(context).push(
@@ -187,10 +266,20 @@ class _ScannerScreenState extends State<ScannerScreen> {
           ),
         ),
       );
+      if (mounted) {
+        _quadSmoother.reset();
+        setState(() {
+          _capturing = false;
+          _liveQuad = null;
+        });
+        await _startLiveDetection();
+      }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context)
             .showSnackBar(SnackBar(content: Text('Capture failed: $e')));
+        _capturing = false;
+        await _startLiveDetection();
       }
     } finally {
       if (mounted) setState(() => _capturing = false);
@@ -243,6 +332,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
 
   @override
   void dispose() {
+    _stopLiveDetection();
     _controller?.removeListener(_onControllerChanged);
     _controller?.dispose();
     SystemChrome.setPreferredOrientations(const []);
@@ -265,9 +355,21 @@ class _ScannerScreenState extends State<ScannerScreen> {
       );
     }
 
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: FutureBuilder<void>(
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop || _popping) return;
+        _popping = true;
+        // Wait for the image stream to stop cleanly before disposing the
+        // CameraController, otherwise CameraX can hold the analyzer surface
+        // and skip live preview the next time the scanner opens.
+        final navigator = Navigator.of(context);
+        await _stopLiveDetection();
+        if (mounted) navigator.pop();
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: FutureBuilder<void>(
         future: _initFuture,
         builder: (context, snapshot) {
           if (_controller == null ||
@@ -278,17 +380,24 @@ class _ScannerScreenState extends State<ScannerScreen> {
           }
           final controller = _controller!;
           final rawAspect = controller.value.aspectRatio;
-          // App stays locked to portrait, so preview box always uses the
-          // portrait sensor ratio (1 / rawAspect when rawAspect > 1).
           final previewAspect = rawAspect > 1 ? 1 / rawAspect : rawAspect;
 
           final guideWidth = _isHeldLandscape ? 0.92 : 0.86;
           final guideHeight = _isHeldLandscape ? 0.62 : 0.82;
+          final liveQuad = _liveQuad;
+
+          final hintText = liveQuad?.isStable == true
+              ? 'Page locked — tap shutter'
+              : liveQuad != null
+                  ? 'Hold steady…'
+                  : isBook
+                      ? (_isHeldLandscape
+                          ? 'Wide book mode — hold steady'
+                          : 'Place open book on a plain surface')
+                      : 'Align page inside the frame';
 
           return Column(
             children: [
-              // Clean top bar for hint + flash so nothing ever sits on top
-              // of the book pages.
               SafeArea(
                 bottom: false,
                 child: Padding(
@@ -296,17 +405,18 @@ class _ScannerScreenState extends State<ScannerScreen> {
                   child: Row(
                     children: [
                       Expanded(
-                        child: isBook
-                            ? Text(
-                                _isHeldLandscape
-                                    ? 'Wide book mode — hold steady'
-                                    : 'Place open book on a plain surface',
-                                style: const TextStyle(
-                                  color: Colors.white70,
-                                  fontSize: 13,
-                                ),
-                              )
-                            : const SizedBox.shrink(),
+                        child: Text(
+                          hintText,
+                          style: TextStyle(
+                            color: liveQuad?.isStable == true
+                                ? const Color(0xFF34D058)
+                                : Colors.white70,
+                            fontSize: 13,
+                            fontWeight: liveQuad?.isStable == true
+                                ? FontWeight.w600
+                                : FontWeight.w400,
+                          ),
+                        ),
                       ),
                       AnimatedRotation(
                         turns: _uiTurns,
@@ -367,22 +477,30 @@ class _ScannerScreenState extends State<ScannerScreen> {
                             fit: StackFit.expand,
                             children: [
                               CameraPreview(controller),
-                              Center(
-                                child: AnimatedFractionallySizedBox(
-                                  duration: const Duration(milliseconds: 220),
-                                  widthFactor: guideWidth,
-                                  heightFactor: guideHeight,
-                                  child: DecoratedBox(
-                                    decoration: BoxDecoration(
-                                      border: Border.all(
-                                        color: Colors.white
-                                            .withValues(alpha: 0.65),
-                                        width: 2,
+                              if (liveQuad == null)
+                                Center(
+                                  child: AnimatedFractionallySizedBox(
+                                    duration:
+                                        const Duration(milliseconds: 220),
+                                    widthFactor: guideWidth,
+                                    heightFactor: guideHeight,
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        border: Border.all(
+                                          color: Colors.white
+                                              .withValues(alpha: 0.55),
+                                          width: 2,
+                                        ),
                                       ),
                                     ),
                                   ),
+                                )
+                              else
+                                IgnorePointer(
+                                  child: CustomPaint(
+                                    painter: _LiveQuadPainter(liveQuad),
+                                  ),
                                 ),
-                              ),
                               if (_focusRingOffset != null)
                                 Positioned(
                                   left: _focusRingOffset!.dx - 28,
@@ -423,7 +541,9 @@ class _ScannerScreenState extends State<ScannerScreen> {
                           shape: BoxShape.circle,
                           color: Colors.white,
                           border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.4),
+                            color: liveQuad?.isStable == true
+                                ? const Color(0xFF34D058)
+                                : Colors.white.withValues(alpha: 0.4),
                             width: 4,
                           ),
                         ),
@@ -444,8 +564,46 @@ class _ScannerScreenState extends State<ScannerScreen> {
           );
         },
       ),
+      ),
     );
   }
+}
+
+class _LiveQuadPainter extends CustomPainter {
+  final NormalizedQuad quad;
+  const _LiveQuadPainter(this.quad);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final pts = quad.corners
+        .map((p) => Offset(p.x * size.width, p.y * size.height))
+        .toList();
+    if (pts.length != 4) return;
+
+    final color =
+        quad.isStable ? const Color(0xFF34D058) : const Color(0xFFFFB020);
+    final fill = Paint()
+      ..color = color.withValues(alpha: quad.isStable ? 0.18 : 0.10)
+      ..style = PaintingStyle.fill;
+    final stroke = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 3
+      ..strokeJoin = StrokeJoin.round;
+
+    final path = Path()..addPolygon(pts, true);
+    canvas.drawPath(path, fill);
+    canvas.drawPath(path, stroke);
+
+    final cornerPaint = Paint()..color = color;
+    for (final pt in pts) {
+      canvas.drawCircle(pt, max(4.0, size.width * 0.011), cornerPaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _LiveQuadPainter oldDelegate) =>
+      oldDelegate.quad != quad;
 }
 
 /// Utility used by later screens to load the raw bytes of a just-captured

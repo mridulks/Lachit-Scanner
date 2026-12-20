@@ -173,6 +173,28 @@ class EdgeDetector {
           otsu.dispose();
           closed.dispose();
         }
+
+        // Cue 4 (V4): Center-sampled LAB paper color-distance mask.
+        // Strong on cream/white pages sitting on wood, dark, or colored desks
+        // even when printed borders or lighting breaks Canny contours.
+        best = _scorePaperColorMask(
+          lab,
+          closeKernel,
+          frameArea,
+          minAreaFraction,
+          scale,
+          best,
+        );
+
+        // Cue 5 (V4 fallback): Edge-projection + fitted-line intersections.
+        // Only runs when Cues 1–4 find no unbroken contour quad (e.g. when
+        // fingers, bookmarks, or shadows cut a side of the page).
+        best ??= _fallbackProjectedLines(
+          blurred,
+          frameArea,
+          minAreaFraction,
+          scale,
+        );
       } finally {
         kernel.dispose();
         closeKernel.dispose();
@@ -188,6 +210,325 @@ class EdgeDetector {
 
     if (best == null) return null;
     return DetectedQuad(best.corners, best.areaFraction);
+  }
+
+  /// V4 Cue 5 (fallback): finds the strongest outer horizontal/vertical edge
+  /// bands via Canny projection profiles, fits 4 straight lines in pure Dart,
+  /// and intersects them into a perspective-accurate quad even when contours
+  /// are broken by fingers, bookmarks, or shadows.
+  static _Candidate? _fallbackProjectedLines(
+    cv.Mat blurred,
+    double frameArea,
+    double minAreaFraction,
+    double scale,
+  ) {
+    cv.Mat edges = cv.Mat.empty();
+    try {
+      edges = cv.canny(blurred, 40, 120);
+      final w = edges.cols;
+      final h = edges.rows;
+      final data = edges.data;
+      if (w < 64 || h < 64 || data.length < w * h) return null;
+
+      final marginX = (w * 0.02).round();
+      final marginY = (h * 0.02).round();
+      final rowCounts = List<int>.filled(h, 0);
+      final colCounts = List<int>.filled(w, 0);
+
+      for (var y = marginY; y < h - marginY; y++) {
+        final row = y * w;
+        for (var x = marginX; x < w - marginX; x++) {
+          if (data[row + x] > 127) {
+            rowCounts[y]++;
+            colCounts[x]++;
+          }
+        }
+      }
+
+      // Require at least a modest span of edge pixels to call a peak a side.
+      final minRowHits = (w * 0.18).round();
+      final minColHits = (h * 0.18).round();
+
+      int? topY = _findStrongestPeak(rowCounts, marginY, (h * 0.42).round(), minRowHits);
+      int? botY = _findStrongestPeak(rowCounts, (h * 0.58).round(), h - marginY, minRowHits);
+      int? leftX = _findStrongestPeak(colCounts, marginX, (w * 0.42).round(), minColHits);
+      int? rightX = _findStrongestPeak(colCounts, (w * 0.58).round(), w - marginX, minColHits);
+
+      if (topY == null || botY == null || leftX == null || rightX == null) {
+        return null;
+      }
+
+      const band = 10;
+      final topLine = _fitHorizontalLine(data, w, h, topY - band, topY + band, leftX, rightX) ?? (0.0, topY.toDouble());
+      final botLine = _fitHorizontalLine(data, w, h, botY - band, botY + band, leftX, rightX) ?? (0.0, botY.toDouble());
+      final leftLine = _fitVerticalLine(data, w, h, leftX - band, leftX + band, topY, botY) ?? (0.0, leftX.toDouble());
+      final rightLine = _fitVerticalLine(data, w, h, rightX - band, rightX + band, topY, botY) ?? (0.0, rightX.toDouble());
+
+      final tl = _intersectHV(topLine, leftLine, w, h);
+      final tr = _intersectHV(topLine, rightLine, w, h);
+      final br = _intersectHV(botLine, rightLine, w, h);
+      final bl = _intersectHV(botLine, leftLine, w, h);
+      if (tl == null || tr == null || br == null || bl == null) return null;
+
+      final fullQuad = _orderCorners([
+        Point(tl.x / scale, tl.y / scale),
+        Point(tr.x / scale, tr.y / scale),
+        Point(br.x / scale, br.y / scale),
+        Point(bl.x / scale, bl.y / scale),
+      ]);
+      if (!_hasDistinctCorners(fullQuad) || !_isConvex(fullQuad)) return null;
+
+      final areaSmall = _quadArea([tl, tr, br, bl]);
+      final areaFrac = areaSmall / frameArea;
+      if (areaFrac < minAreaFraction || areaFrac > maxAreaFraction) return null;
+
+      final rectScore = _rectangularityScore(fullQuad);
+      if (rectScore < 0.35) return null;
+
+      return _Candidate(fullQuad, areaFrac, areaFrac * 0.35 + rectScore * 0.65);
+    } finally {
+      edges.dispose();
+    }
+  }
+
+  static int? _findStrongestPeak(List<int> counts, int start, int end, int minVal) {
+    int? bestIdx;
+    var bestScore = minVal * 2;
+    for (var i = max(1, start); i < min(counts.length - 1, end); i++) {
+      // Smooth over 3 bins so slightly tilted edges sum cleanly.
+      final score = counts[i - 1] + counts[i] + counts[i + 1];
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  /// Fits `y = m * x + b` on Canny edge pixels inside the horizontal band.
+  static (double, double)? _fitHorizontalLine(
+    Uint8List data,
+    int w,
+    int h,
+    int y0,
+    int y1,
+    int x0,
+    int x1,
+  ) {
+    final sy0 = y0.clamp(0, h - 1);
+    final sy1 = y1.clamp(0, h - 1);
+    final sx0 = x0.clamp(0, w - 1);
+    final sx1 = x1.clamp(0, w - 1);
+    var n = 0;
+    double sumX = 0, sumY = 0, sumXX = 0, sumXY = 0;
+    for (var y = sy0; y <= sy1; y++) {
+      final row = y * w;
+      for (var x = sx0; x <= sx1; x++) {
+        if (data[row + x] > 127) {
+          n++;
+          sumX += x;
+          sumY += y;
+          sumXX += x * x;
+          sumXY += x * y;
+        }
+      }
+    }
+    if (n < 12) return null;
+    final denom = n * sumXX - sumX * sumX;
+    if (denom.abs() < 1e-6) return null;
+    final m = (n * sumXY - sumX * sumY) / denom;
+    if (m.abs() > 0.35) return null;
+    final b = (sumY - m * sumX) / n;
+    return (m, b);
+  }
+
+  /// Fits `x = m * y + b` on Canny edge pixels inside the vertical band.
+  static (double, double)? _fitVerticalLine(
+    Uint8List data,
+    int w,
+    int h,
+    int x0,
+    int x1,
+    int y0,
+    int y1,
+  ) {
+    final sx0 = x0.clamp(0, w - 1);
+    final sx1 = x1.clamp(0, w - 1);
+    final sy0 = y0.clamp(0, h - 1);
+    final sy1 = y1.clamp(0, h - 1);
+    var n = 0;
+    double sumX = 0, sumY = 0, sumXX = 0, sumXY = 0;
+    for (var y = sy0; y <= sy1; y++) {
+      final row = y * w;
+      for (var x = sx0; x <= sx1; x++) {
+        if (data[row + x] > 127) {
+          n++;
+          sumY += y;
+          sumX += x;
+          sumXX += y * y;
+          sumXY += y * x;
+        }
+      }
+    }
+    if (n < 12) return null;
+    final denom = n * sumXX - sumY * sumY;
+    if (denom.abs() < 1e-6) return null;
+    final m = (n * sumXY - sumY * sumX) / denom;
+    if (m.abs() > 0.35) return null;
+    final b = (sumX - m * sumY) / n;
+    return (m, b);
+  }
+
+  /// Intersects `y = mh * x + bh` and `x = mv * y + bv`.
+  static Point<double>? _intersectHV(
+    (double, double) hLine,
+    (double, double) vLine,
+    int w,
+    int h,
+  ) {
+    final mh = hLine.$1, bh = hLine.$2;
+    final mv = vLine.$1, bv = vLine.$2;
+    final denom = 1.0 - mh * mv;
+    if (denom.abs() < 1e-6) return null;
+    final y = (mh * bv + bh) / denom;
+    final x = mv * y + bv;
+    if (x < -w * 0.05 || x > w * 1.05 || y < -h * 0.05 || y > h * 1.05) {
+      return null;
+    }
+    return Point(x.clamp(0.0, (w - 1).toDouble()), y.clamp(0.0, (h - 1).toDouble()));
+  }
+
+  static double _quadArea(List<Point<double>> q) {
+    var sum = 0.0;
+    for (var i = 0; i < 4; i++) {
+      final a = q[i];
+      final b = q[(i + 1) % 4];
+      sum += a.x * b.y - b.x * a.y;
+    }
+    return (sum.abs()) * 0.5;
+  }
+
+  /// V4 Cue 4: samples the brightest ~60% of a central 20%x20% patch in LAB
+  /// space to estimate the page's paper color (ignoring dark ink strokes),
+  /// builds a chroma-weighted distance mask so shadows on the same paper stay
+  /// connected, closes small text gaps, and scores resulting outer quads.
+  static _Candidate? _scorePaperColorMask(
+    cv.Mat lab,
+    cv.Mat closeKernel,
+    double frameArea,
+    double minAreaFraction,
+    double scale,
+    _Candidate? currentBest,
+  ) {
+    final w = lab.cols;
+    final h = lab.rows;
+    final data = lab.data;
+    if (w < 32 || h < 32 || data.length < w * h * 3) return currentBest;
+
+    // Sample the center 20%x20% patch (almost always inside the book/page).
+    final sx0 = (w * 0.40).round();
+    final sx1 = (w * 0.60).round();
+    final sy0 = (h * 0.40).round();
+    final sy1 = (h * 0.60).round();
+    final lSamples = <int>[];
+    for (var y = sy0; y < sy1; y += 2) {
+      for (var x = sx0; x < sx1; x += 2) {
+        lSamples.add(data[(y * w + x) * 3]);
+      }
+    }
+    if (lSamples.isEmpty) return currentBest;
+    lSamples.sort();
+    // Brightest 60% avoids dark text strokes inside the center patch.
+    final lFloor = lSamples[(lSamples.length * 0.40).floor()];
+    final brightL = <int>[];
+    final brightA = <int>[];
+    final brightB = <int>[];
+    for (var y = sy0; y < sy1; y += 2) {
+      for (var x = sx0; x < sx1; x += 2) {
+        final p = (y * w + x) * 3;
+        final lVal = data[p];
+        if (lVal >= lFloor) {
+          brightL.add(lVal);
+          brightA.add(data[p + 1]);
+          brightB.add(data[p + 2]);
+        }
+      }
+    }
+    if (brightL.isEmpty) return currentBest;
+    brightL.sort();
+    brightA.sort();
+    brightB.sort();
+    final paperL = brightL[brightL.length ~/ 2].toDouble();
+    final paperA = brightA[brightA.length ~/ 2].toDouble();
+    final paperB = brightB[brightB.length ~/ 2].toDouble();
+
+    // Chroma-weighted LAB distance: penalize hue differences (paper vs desk)
+    // more than moderate luminance shifts (shadows on the same paper).
+    const double maxDistSq = 28.0 * 28.0;
+    final maskBytes = Uint8List(w * h);
+    for (var i = 0; i < w * h; i++) {
+      final p = i * 3;
+      final dL = (data[p] - paperL) * 0.45;
+      final dA = (data[p + 1] - paperA) * 1.6;
+      final dB = (data[p + 2] - paperB) * 1.6;
+      if (dL * dL + dA * dA + dB * dB <= maxDistSq) {
+        maskBytes[i] = 255;
+      }
+    }
+
+    cv.Mat rawMask = cv.Mat.empty();
+    cv.Mat closed = cv.Mat.empty();
+    try {
+      rawMask = _grayMatFromMaskBytes(maskBytes, w, h);
+      closed = cv.morphologyEx(rawMask, cv.MORPH_CLOSE, closeKernel);
+      return _scoreContoursFromBinary(
+        closed,
+        frameArea,
+        minAreaFraction,
+        scale,
+        currentBest,
+      );
+    } finally {
+      rawMask.dispose();
+      closed.dispose();
+    }
+  }
+
+  /// Wraps a binary 0/255 mask into an uncompressed 24-bit BMP and decodes
+  /// it as grayscale via cv.imdecode (proven safe on dartcv4 1.1.8).
+  static cv.Mat _grayMatFromMaskBytes(Uint8List mask, int width, int height) {
+    final rowStride = width * 3;
+    final paddedRowStride = (rowStride + 3) & ~3;
+    final pixelDataSize = paddedRowStride * height;
+    const headerSize = 54;
+    final fileSize = headerSize + pixelDataSize;
+    final bmp = Uint8List(fileSize);
+    final bd = ByteData.sublistView(bmp);
+
+    bmp[0] = 0x42; // 'B'
+    bmp[1] = 0x4D; // 'M'
+    bd.setUint32(2, fileSize, Endian.little);
+    bd.setUint32(10, headerSize, Endian.little);
+
+    bd.setUint32(14, 40, Endian.little);
+    bd.setInt32(18, width, Endian.little);
+    bd.setInt32(22, -height, Endian.little);
+    bd.setUint16(26, 1, Endian.little);
+    bd.setUint16(28, 24, Endian.little);
+    bd.setUint32(34, pixelDataSize, Endian.little);
+
+    for (var y = 0; y < height; y++) {
+      final srcRow = y * width;
+      final dstRow = headerSize + y * paddedRowStride;
+      for (var x = 0; x < width; x++) {
+        final v = mask[srcRow + x];
+        final d = dstRow + x * 3;
+        bmp[d] = v;
+        bmp[d + 1] = v;
+        bmp[d + 2] = v;
+      }
+    }
+    return cv.imdecode(bmp, cv.IMREAD_GRAYSCALE);
   }
 
   static _Candidate? _scoreCannyPass(

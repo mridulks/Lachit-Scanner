@@ -1,14 +1,16 @@
-# Lachit Scanner — V3 (`1.0.0+3`)
+# Lachit Scanner — V4
 
 Free, 100% offline, no-watermark, no-account document and book scanner built with Flutter for Android and iOS. Everything is processed and stored locally on device — the app never requests `INTERNET` permission or uses cloud services.
 
-## Features in V3
+## Features
 
 - **Document & Book Scanning**
-  - **Document Mode**: single-page capture with multi-cue edge detection (`EdgeDetector`) and 8-handle manual corner/edge adjustment (`CornerAdjustScreen`).
+  - **Live Preview Border Tracking (V4)**: offline, vFlat-style live detected border overlay on the camera preview (`LiveQuadDetector` + `QuadSmoother`) using downsampled YUV420/BGRA8888 frames, multi-frame EMA smoothing, and an amber (`Hold steady…`) → green (`Page locked — tap shutter`) lock indicator before capture.
+  - **Multi-Cue Border Detection (V4)**: combines CLAHE Canny, LAB chroma Canny, Otsu binary close, a center-sampled chroma-weighted LAB paper color-distance mask (**Cue 4**), and a pure-Dart edge-projection + fitted-line intersection fallback (**Cue 5**) for broken or finger-occluded edges.
+  - **Document Mode**: single-page capture with 8-handle manual corner/edge adjustment (`CornerAdjustScreen`).
   - **Book Mode**: single-page and two-page spread scanning with portrait-locked UI and automatic viewfinder orientation cue rotation.
-  - **Two-Page Book Splitting**: fast single-pass in-memory spread flattening and gutter splitting (`BookProcessor.flattenAndSplitDirect`) with draggable gutter guides.
-  - **Camera Controls**: `ResolutionPreset.max` (with fallback to `veryHigh`), auto focus/exposure, tap-to-focus indicator, and flash toggle.
+  - **Two-Page Book Splitting**: single-pass direct half-page warping from the raw photo (`BookProcessor.splitQuadsInSource`) processed in parallel across background isolates with draggable gutter guides.
+  - **Camera Controls**: `ResolutionPreset.max` (with fallback to `veryHigh`), auto focus/exposure, tap-to-focus indicator, flash toggle, and resilient CameraX stream lifecycle handling across **Back** / **Retake** transitions.
 - **Image Enhancement & Cleanup**
   - **Color / Grayscale / B&W Modes**: cubic perspective warp (`INTER_CUBIC` + `BORDER_REPLICATE`), CIE LAB illumination/shadow flattening, CLAHE grayscale polish, adaptive B&W thresholding, and crisp unsharp masking.
   - **Non-Destructive Editing & Real Preview**: `ImageEnhancementScreen` saves an untouched `_orig` backup copy alongside each page, renders a debounced downscaled OpenCV preview as you adjust sliders or modes, and includes a **Reset** button.
@@ -19,9 +21,9 @@ Free, 100% offline, no-watermark, no-account document and book scanner built wit
   - All heavy OpenCV operations run off the UI thread in background isolates through `CvRunner` (`Isolate.run()`).
 - **Library, Viewer & Export**
   - Local Hive storage (`StorageService`) with document renaming, batch selection, multi-page reordering, rotation, retake/replace, crop, and markup.
-  - **Full-Page Viewer Controls**: quick bottom action bar for Enhance, Dewarp, Crop, Markup, and Share with live image refresh.
+  - **Full-Page Viewer**: horizontal swipe (`PageView`) across all pages with zoom-aware scroll locking and a bottom action bar for Enhance, Dewarp, Crop, Markup, and Share.
   - **Statistics**: accessible from the Home screen 3-dot menu (below *Tips for better scanning*), showing books scanned, documents scanned, and total pages.
-  - **Export**: single- or multi-page PDF and JPEG export (`ExportQuality.balanced` / `small` / `best`) and native share sheet support.
+  - **Export**: single- or multi-page PDF and JPEG export (`ExportQuality.balanced` / `small` / `best`), including **Uniform (match book size)** PDF sizing (`PdfPageSizing.uniform`), and native share sheet support.
 
 ## Building & Running
 
@@ -31,7 +33,7 @@ flutter analyze
 flutter run
 ```
 
-For a release/debug APK:
+For a debug APK:
 
 ```bash
 flutter build apk --debug
@@ -50,19 +52,20 @@ Packages are intentionally pinned on compatible major versions (`opencv_dart: ^1
 ```text
 lib/
  ├─ core/
- │   ├─ cv/        # cv_runner, edge_detector, book_detector, book_processor,
- │   │             # gutter_detector, finger_remover, page_dewarp, warp
- │   ├─ export/    # pdf_export, image_export
+ │   ├─ cv/        # cv_runner, live_quad_detector, edge_detector,
+ │   │             # book_detector, book_processor, gutter_detector,
+ │   │             # finger_remover, page_dewarp, warp
+ │   ├─ export/    # pdf_builder, image_export
  │   ├─ storage/   # storage_service (Hive + local files + _orig backups)
  │   ├─ providers.dart
  │   └─ scan_kind.dart
  ├─ features/
  │   ├─ home/            # Library list, 3-dot menu, Statistics dialog
- │   ├─ scanner/         # Camera viewfinder, orientation cues, tap-to-focus
+ │   ├─ scanner/         # Camera preview, live quad overlay, tap-to-focus
  │   ├─ corner_adjust/   # 8-handle quad & gutter guide editor
  │   ├─ gutter_adjust/   # Post-flatten gutter review & 180° flip
- │   ├─ document_editor/ # Page list, viewer, enhance, erase brush, crop, markup
- │   └─ export/          # PDF & JPEG export screen
+ │   ├─ document_editor/ # Page list, swipe viewer, enhance, erase brush, crop, markup
+ │   └─ export/          # PDF (match/uniform/A4/Letter) & JPEG export screen
  ├─ models/        # ScanDocument, ScanPage & Hive adapters
  └─ main.dart
 ```
