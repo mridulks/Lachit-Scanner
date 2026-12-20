@@ -157,9 +157,64 @@ class BookProcessor {
     }
   }
 
+  /// Computes the left and right page quads directly in raw source-photo
+  /// pixel coordinates from the outer spread corners and the user's gutter
+  /// control points. Warping each half ONCE directly from the raw photo avoids
+  /// the old 3-pass full-res INTER_CUBIC warp (and double resampling blur).
+  static (List<Point<double>>, List<Point<double>>) splitQuadsInSource({
+    required List<Point<double>> outerCorners,
+    required List<Point<double>> gutterImagePoints,
+  }) {
+    final (rawW, rawH) = ImageWarper.outputSizeForQuad(outerCorners);
+    final rotated = rawH > rawW;
+    final spreadW = (rotated ? rawH : rawW).toDouble();
+    final spreadH = (rotated ? rawW : rawH).toDouble();
+
+    final gutter = GutterPath.fromImagePoints(
+      imagePoints: gutterImagePoints,
+      corners: outerCorners,
+      width: spreadW,
+      height: spreadH,
+      rotated: rotated,
+    );
+
+    final tTop = (gutter.xAt(0) / spreadW).clamp(0.05, 0.95);
+    final tBottom = (gutter.xAt(spreadH) / spreadW).clamp(0.05, 0.95);
+
+    Point<double> spreadToSource(double su, double sv) {
+      final srcU = rotated ? 1.0 - sv : su;
+      final srcV = rotated ? su : sv;
+      final tl = outerCorners[0];
+      final tr = outerCorners[1];
+      final br = outerCorners[2];
+      final bl = outerCorners[3];
+      final topX = tl.x + (tr.x - tl.x) * srcU;
+      final topY = tl.y + (tr.y - tl.y) * srcU;
+      final botX = bl.x + (br.x - bl.x) * srcU;
+      final botY = bl.y + (br.y - bl.y) * srcU;
+      return Point(
+        topX + (botX - topX) * srcV,
+        topY + (botY - topY) * srcV,
+      );
+    }
+
+    final leftQuad = [
+      spreadToSource(0.0, 0.0),
+      spreadToSource(tTop, 0.0),
+      spreadToSource(tBottom, 1.0),
+      spreadToSource(0.0, 1.0),
+    ];
+    final rightQuad = [
+      spreadToSource(tTop, 0.0),
+      spreadToSource(1.0, 0.0),
+      spreadToSource(1.0, 1.0),
+      spreadToSource(tBottom, 1.0),
+    ];
+    return (leftQuad, rightQuad);
+  }
+
   /// Fast single-pass entry point for direct two-page splitting from the
-  /// CornerAdjustScreen. Keeps the flattened spread in memory as a `cv.Mat`
-  /// instead of doing 1–2 slow lossless PNG encode/decode round-trips.
+  /// CornerAdjustScreen. Warps each half once directly from the raw photo.
   static BookSplitResult flattenAndSplitDirect({
     required Uint8List imageBytes,
     required List<Point<double>> outerCorners,
@@ -168,87 +223,24 @@ class BookProcessor {
     bool dewarp = false,
     bool removeFingers = true,
   }) {
-    final src = cv.imdecode(imageBytes, cv.IMREAD_COLOR);
-    cv.Mat warped = cv.Mat.empty();
-    cv.Mat spreadMat = cv.Mat.empty();
-    cv.Mat leftWarped = cv.Mat.empty();
-    cv.Mat rightWarped = cv.Mat.empty();
-    cv.Mat leftWorking = cv.Mat.empty();
-    cv.Mat rightWorking = cv.Mat.empty();
-    cv.Mat leftEnhanced = cv.Mat.empty();
-    cv.Mat rightEnhanced = cv.Mat.empty();
-    try {
-      warped = ImageWarper.warpMatToQuadFlat(src, outerCorners);
-      final rotated = warped.rows > warped.cols;
-      if (rotated) {
-        spreadMat = cv.rotate(warped, cv.ROTATE_90_COUNTERCLOCKWISE);
-      } else {
-        spreadMat = warped;
-        warped = cv.Mat.empty();
-      }
-
-      final w = spreadMat.cols.toDouble();
-      final h = spreadMat.rows.toDouble();
-      final gutter = GutterPath.fromImagePoints(
-        imagePoints: gutterImagePoints,
-        corners: outerCorners,
-        width: w,
-        height: h,
-        rotated: rotated,
-      );
-
-      final leftQuad = [
-        const Point(0.0, 0.0),
-        Point(gutter.xAt(0), 0.0),
-        Point(gutter.xAt(h), h),
-        Point(0.0, h),
-      ];
-      final rightQuad = [
-        Point(gutter.xAt(0), 0.0),
-        Point(w, 0.0),
-        Point(w, h),
-        Point(gutter.xAt(h), h),
-      ];
-
-      leftWarped = ImageWarper.warpMatToQuadFlat(spreadMat, leftQuad);
-      rightWarped = ImageWarper.warpMatToQuadFlat(spreadMat, rightQuad);
-
-      if (removeFingers) {
-        leftWorking = FingerRemover.remove(leftWarped).image;
-        rightWorking = FingerRemover.remove(rightWarped).image;
-      } else {
-        leftWorking = leftWarped;
-        rightWorking = rightWarped;
-        leftWarped = cv.Mat.empty();
-        rightWarped = cv.Mat.empty();
-      }
-
-      if (dewarp) {
-        final ld = PageDewarper.dewarp(leftWorking).image;
-        leftWorking.dispose();
-        leftWorking = ld;
-        final rd = PageDewarper.dewarp(rightWorking).image;
-        rightWorking.dispose();
-        rightWorking = rd;
-      }
-
-      leftEnhanced = ImageWarper.applyColorMode(leftWorking, colorMode);
-      rightEnhanced = ImageWarper.applyColorMode(rightWorking, colorMode);
-
-      return BookSplitResult(
-        ImageWarper.encodeJpeg(leftEnhanced),
-        ImageWarper.encodeJpeg(rightEnhanced),
-      );
-    } finally {
-      src.dispose();
-      warped.dispose();
-      spreadMat.dispose();
-      leftWarped.dispose();
-      rightWarped.dispose();
-      leftWorking.dispose();
-      rightWorking.dispose();
-      leftEnhanced.dispose();
-      rightEnhanced.dispose();
-    }
+    final (leftQuad, rightQuad) = splitQuadsInSource(
+      outerCorners: outerCorners,
+      gutterImagePoints: gutterImagePoints,
+    );
+    final left = ImageWarper.warpAndEnhance(
+      imageBytes: imageBytes,
+      corners: leftQuad,
+      colorMode: colorMode,
+      removeFingers: removeFingers,
+      dewarp: dewarp,
+    );
+    final right = ImageWarper.warpAndEnhance(
+      imageBytes: imageBytes,
+      corners: rightQuad,
+      colorMode: colorMode,
+      removeFingers: removeFingers,
+      dewarp: dewarp,
+    );
+    return BookSplitResult(left, right);
   }
 }

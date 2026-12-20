@@ -225,6 +225,11 @@ class _ExportScreenState extends ConsumerState<ExportScreen> {
                     value: PdfPageSizing.matchImage,
                   ),
                   RadioListTile<PdfPageSizing>(
+                    title: Text('Uniform (match book size)'),
+                    subtitle: Text('Makes every page the same size without cropping'),
+                    value: PdfPageSizing.uniform,
+                  ),
+                  RadioListTile<PdfPageSizing>(
                     title: Text('A4 (fit)'),
                     value: PdfPageSizing.a4Fit,
                   ),

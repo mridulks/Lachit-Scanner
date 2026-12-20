@@ -84,19 +84,30 @@ class CvRunner {
     required ColorMode colorMode,
     bool removeFingers = true,
     bool dewarp = false,
-  }) {
-    final safeOuter = List<Point<double>>.of(outerCorners);
-    final safeGutter = List<Point<double>>.of(gutterImagePoints);
-    return Isolate.run(
-      () => BookProcessor.flattenAndSplitDirect(
+  }) async {
+    final (leftQuad, rightQuad) = BookProcessor.splitQuadsInSource(
+      outerCorners: List<Point<double>>.of(outerCorners),
+      gutterImagePoints: List<Point<double>>.of(gutterImagePoints),
+    );
+    // Warp, clean, enhance, and JPEG-encode both halves in parallel across
+    // two background isolates instead of running sequentially on one core.
+    final results = await Future.wait([
+      warpAndEnhance(
         imageBytes: imageBytes,
-        outerCorners: safeOuter,
-        gutterImagePoints: safeGutter,
+        corners: leftQuad,
         colorMode: colorMode,
         removeFingers: removeFingers,
         dewarp: dewarp,
       ),
-    );
+      warpAndEnhance(
+        imageBytes: imageBytes,
+        corners: rightQuad,
+        colorMode: colorMode,
+        removeFingers: removeFingers,
+        dewarp: dewarp,
+      ),
+    ]);
+    return BookSplitResult(results[0], results[1]);
   }
 
   static Future<WarpResult> rotate180(WarpResult input) {

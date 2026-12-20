@@ -12,7 +12,7 @@ import 'package:image/image.dart' as img;
 
 import '../../models/page.dart';
 
-enum PdfPageSizing { matchImage, a4Fit, letterFit }
+enum PdfPageSizing { matchImage, uniform, a4Fit, letterFit }
 
 class PdfBuilder {
   /// Builds a PDF from [pages] (already in display order) and writes it to
@@ -26,17 +26,36 @@ class PdfBuilder {
   }) async {
     final doc = pw.Document();
 
+    // Decode/rotate all pages up front so `PdfPageSizing.uniform` can compute
+    // one consistent median page size across the entire document.
+    final rendered = <_RotatedImage>[];
     for (final page in pages) {
       final bytes = await File(page.imagePath).readAsBytes();
-      final rotated = _applyRotation(bytes, page.rotation);
+      rendered.add(_applyRotation(bytes, page.rotation));
+    }
+
+    PdfPageFormat? uniformFormat;
+    if (sizing == PdfPageSizing.uniform && rendered.isNotEmpty) {
+      final widths = rendered.map((r) => r.width).toList()..sort();
+      final heights = rendered.map((r) => r.height).toList()..sort();
+      final mid = rendered.length ~/ 2;
+      uniformFormat = PdfPageFormat(
+        widths[mid].toDouble(),
+        heights[mid].toDouble(),
+        marginAll: 0,
+      );
+    }
+
+    for (final rotated in rendered) {
       final image = pw.MemoryImage(rotated.bytes);
 
       final pageFormat = switch (sizing) {
         PdfPageSizing.matchImage => PdfPageFormat(
-          rotated.width.toDouble(),
-          rotated.height.toDouble(),
-          marginAll: 0,
-        ),
+            rotated.width.toDouble(),
+            rotated.height.toDouble(),
+            marginAll: 0,
+          ),
+        PdfPageSizing.uniform => uniformFormat!,
         PdfPageSizing.a4Fit => PdfPageFormat.a4,
         PdfPageSizing.letterFit => PdfPageFormat.letter,
       };

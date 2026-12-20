@@ -1,8 +1,7 @@
-// Full-screen page viewer with direct editing & export controls.
-// Doubles as the "confirm my rotation" view (rotate controls stay in the
-// app bar) and adds a bottom action bar for Enhance, Dewarp, Crop, Markup,
-// and Share so users can inspect and refine a page without bouncing back
-// to the document list.
+// Full-screen page viewer with horizontal swipe navigation and direct editing
+// & export controls. Users can swipe left/right across all pages of the
+// document without bouncing back to the page list, while Rotate, Enhance,
+// Dewarp, Crop, Markup, and Share always act on the currently visible page.
 
 import 'dart:io';
 
@@ -36,12 +35,43 @@ class PageViewerScreen extends ConsumerStatefulWidget {
 }
 
 class _PageViewerScreenState extends ConsumerState<PageViewerScreen> {
+  late final PageController _pageController;
+  late List<ScanPage> _pages;
+  late int _currentIndex;
+  final Map<String, int> _imageVersions = {};
   bool _busy = false;
-  int _imageVersion = 0;
+  bool _isZoomed = false;
 
-  void _refreshImage() {
-    FileImage(File(widget.page.imagePath)).evict();
-    _imageVersion++;
+  ScanPage get _currentPage => _pages[_currentIndex];
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.document != null) {
+      final storage = ref.read(storageProvider);
+      final loaded = storage.pagesFor(widget.document!);
+      _pages = loaded.isNotEmpty ? loaded : [widget.page];
+      final foundIdx = _pages.indexWhere((p) => p.id == widget.page.id);
+      _currentIndex = foundIdx >= 0
+          ? foundIdx
+          : widget.index.clamp(0, _pages.length - 1);
+    } else {
+      _pages = [widget.page];
+      _currentIndex = 0;
+    }
+    _pageController = PageController(initialPage: _currentIndex);
+  }
+
+  @override
+  void dispose() {
+    _pageController.dispose();
+    super.dispose();
+  }
+
+  void _refreshCurrentImage() {
+    final page = _currentPage;
+    FileImage(File(page.imagePath)).evict();
+    _imageVersions[page.id] = (_imageVersions[page.id] ?? 0) + 1;
     ref.read(documentVersionProvider.notifier).state++;
     if (mounted) setState(() {});
   }
@@ -51,7 +81,7 @@ class _PageViewerScreenState extends ConsumerState<PageViewerScreen> {
     setState(() => _busy = true);
     try {
       final storage = ref.read(storageProvider);
-      await storage.rotatePage(widget.page, clockwise: clockwise);
+      await storage.rotatePage(_currentPage, clockwise: clockwise);
       ref.read(documentVersionProvider.notifier).state++;
       if (mounted) setState(() {});
     } finally {
@@ -63,42 +93,42 @@ class _PageViewerScreenState extends ConsumerState<PageViewerScreen> {
     if (_busy) return;
     final changed = await Navigator.of(context).push<bool>(
       MaterialPageRoute(
-        builder: (_) => ImageEnhancementScreen(page: widget.page),
+        builder: (_) => ImageEnhancementScreen(page: _currentPage),
       ),
     );
-    if (changed == true) _refreshImage();
+    if (changed == true) _refreshCurrentImage();
   }
 
   Future<void> _openCrop() async {
     if (_busy) return;
     final changed = await Navigator.of(context).push<bool>(
       MaterialPageRoute(
-        builder: (_) => CropScreen(page: widget.page),
+        builder: (_) => CropScreen(page: _currentPage),
       ),
     );
-    if (changed == true) _refreshImage();
+    if (changed == true) _refreshCurrentImage();
   }
 
   Future<void> _openMarkup() async {
     if (_busy) return;
     final changed = await Navigator.of(context).push<bool>(
       MaterialPageRoute(
-        builder: (_) => MarkupScreen(page: widget.page),
+        builder: (_) => MarkupScreen(page: _currentPage),
       ),
     );
-    if (changed == true) _refreshImage();
+    if (changed == true) _refreshCurrentImage();
   }
 
   Future<void> _dewarpPage() async {
     if (_busy) return;
     setState(() => _busy = true);
     try {
-      final file = File(widget.page.imagePath);
+      final file = File(_currentPage.imagePath);
       final bytes = await file.readAsBytes();
       final res = await CvRunner.dewarpPage(bytes);
       if (res.applied) {
         await file.writeAsBytes(res.jpegBytes);
-        _refreshImage();
+        _refreshCurrentImage();
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text('Flattened curved text lines.')),
@@ -128,7 +158,7 @@ class _PageViewerScreenState extends ConsumerState<PageViewerScreen> {
       MaterialPageRoute(
         builder: (_) => ExportScreen(
           document: widget.document!,
-          singlePage: widget.page,
+          singlePage: _currentPage,
         ),
       ),
     );
@@ -141,7 +171,7 @@ class _PageViewerScreenState extends ConsumerState<PageViewerScreen> {
       appBar: AppBar(
         backgroundColor: Colors.black,
         foregroundColor: Colors.white,
-        title: Text('Page ${widget.index + 1} of ${widget.total}'),
+        title: Text('Page ${_currentIndex + 1} of ${_pages.length}'),
         actions: [
           IconButton(
             onPressed: _busy ? null : () => _rotate(clockwise: false),
@@ -158,16 +188,31 @@ class _PageViewerScreenState extends ConsumerState<PageViewerScreen> {
       body: Stack(
         fit: StackFit.expand,
         children: [
-          Center(
-            child: InteractiveViewer(
-              minScale: 1,
-              maxScale: 5,
-              key: ValueKey('${widget.page.rotation}_$_imageVersion'),
-              child: RotatedBox(
-                quarterTurns: widget.page.rotation ~/ 90,
-                child: Image.file(File(widget.page.imagePath)),
-              ),
-            ),
+          PageView.builder(
+            controller: _pageController,
+            physics: _isZoomed
+                ? const NeverScrollableScrollPhysics()
+                : const PageScrollPhysics(),
+            itemCount: _pages.length,
+            onPageChanged: (index) {
+              setState(() {
+                _currentIndex = index;
+                _isZoomed = false;
+              });
+            },
+            itemBuilder: (context, index) {
+              final page = _pages[index];
+              final version = _imageVersions[page.id] ?? 0;
+              return _ZoomablePageView(
+                key: ValueKey('${page.id}_${page.rotation}_$version'),
+                page: page,
+                onZoomChanged: (zoomed) {
+                  if (index == _currentIndex && zoomed != _isZoomed) {
+                    setState(() => _isZoomed = zoomed);
+                  }
+                },
+              );
+            },
           ),
           if (_busy)
             const ColoredBox(
@@ -213,6 +258,62 @@ class _PageViewerScreenState extends ConsumerState<PageViewerScreen> {
                 ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ZoomablePageView extends StatefulWidget {
+  final ScanPage page;
+  final ValueChanged<bool> onZoomChanged;
+
+  const _ZoomablePageView({
+    super.key,
+    required this.page,
+    required this.onZoomChanged,
+  });
+
+  @override
+  State<_ZoomablePageView> createState() => _ZoomablePageViewState();
+}
+
+class _ZoomablePageViewState extends State<_ZoomablePageView> {
+  final TransformationController _controller = TransformationController();
+  bool _zoomed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller.addListener(_handleTransform);
+  }
+
+  @override
+  void dispose() {
+    _controller.removeListener(_handleTransform);
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _handleTransform() {
+    final scale = _controller.value.getMaxScaleOnAxis();
+    final isZoomed = scale > 1.05;
+    if (isZoomed != _zoomed) {
+      _zoomed = isZoomed;
+      widget.onZoomChanged(isZoomed);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: InteractiveViewer(
+        transformationController: _controller,
+        minScale: 1,
+        maxScale: 5,
+        child: RotatedBox(
+          quarterTurns: widget.page.rotation ~/ 90,
+          child: Image.file(File(widget.page.imagePath)),
         ),
       ),
     );

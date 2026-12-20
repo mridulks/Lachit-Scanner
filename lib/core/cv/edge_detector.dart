@@ -241,15 +241,8 @@ class EdgeDetector {
       if (areaFrac < minAreaFraction || areaFrac > maxAreaFraction) continue;
 
       final peri = cv.arcLength(c, true);
-      final approx = cv.approxPolyDP(c, 0.02 * peri, true);
-      final approxPts = approx.toList();
-      if (approxPts.length != 4) continue;
-
-      final quad = approxPts
-          .map((p) => Point<double>(p.x / scale, p.y / scale))
-          .toList();
-      final ordered = _orderCorners(quad);
-      if (!_isConvex(ordered)) continue;
+      final ordered = _extractBestQuad(c, peri, scale);
+      if (ordered == null) continue;
 
       final rectScore = _rectangularityScore(ordered);
       // Skip degenerate/collapsed quads.
@@ -279,6 +272,98 @@ class EdgeDetector {
       }
     }
     return best;
+  }
+
+  /// Tries multiple `approxPolyDP` epsilons on the contour, then falls back
+  /// to its convex hull so rounded book corners, dipped spines, or thumb
+  /// notches still resolve cleanly to 4 ordered distinct corners.
+  static List<Point<double>>? _extractBestQuad(
+    cv.VecPoint contour,
+    double peri,
+    double scale,
+  ) {
+    for (final eps in const [0.02, 0.03, 0.04]) {
+      final approx = cv.approxPolyDP(contour, eps * peri, true);
+      final pts = approx.toList();
+      if (pts.length == 4) {
+        final ordered = _orderCorners(
+          pts.map((p) => Point<double>(p.x / scale, p.y / scale)).toList(),
+        );
+        if (_hasDistinctCorners(ordered) && _isConvex(ordered)) {
+          return ordered;
+        }
+      }
+    }
+
+    // Fallback: bridge slight spine dips or thumb notches using a pure-Dart
+    // Andrew's monotone chain convex hull (zero native API-drift risk).
+    final rawPts = contour
+        .toList()
+        .map((p) => Point<double>(p.x.toDouble(), p.y.toDouble()))
+        .toList();
+    final hull = _convexHull(rawPts);
+    if (hull.length >= 4) {
+      final hullVec = cv.VecPoint.fromList([
+        for (final p in hull) cv.Point(p.x.round(), p.y.round()),
+      ]);
+      final hullPeri = cv.arcLength(hullVec, true);
+      for (final eps in const [0.02, 0.03, 0.04, 0.05]) {
+        final approx = cv.approxPolyDP(hullVec, eps * hullPeri, true);
+        final pts = approx.toList();
+        if (pts.length == 4) {
+          final ordered = _orderCorners(
+            pts.map((p) => Point<double>(p.x / scale, p.y / scale)).toList(),
+          );
+          if (_hasDistinctCorners(ordered) && _isConvex(ordered)) {
+            return ordered;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  /// Pure-Dart convex hull (Andrew's monotone chain) in CCW order.
+  static List<Point<double>> _convexHull(List<Point<double>> points) {
+    if (points.length <= 3) return points;
+    final pts = [...points]..sort((a, b) {
+      final cx = a.x.compareTo(b.x);
+      return cx != 0 ? cx : a.y.compareTo(b.y);
+    });
+    double cross(Point<double> o, Point<double> a, Point<double> b) =>
+        (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+
+    final lower = <Point<double>>[];
+    for (final p in pts) {
+      while (lower.length >= 2 &&
+          cross(lower[lower.length - 2], lower.last, p) <= 0) {
+        lower.removeLast();
+      }
+      lower.add(p);
+    }
+    final upper = <Point<double>>[];
+    for (final p in pts.reversed) {
+      while (upper.length >= 2 &&
+          cross(upper[upper.length - 2], upper.last, p) <= 0) {
+        upper.removeLast();
+      }
+      upper.add(p);
+    }
+    lower.removeLast();
+    upper.removeLast();
+    return [...lower, ...upper];
+  }
+
+  static bool _hasDistinctCorners(List<Point<double>> q) {
+    if (q.length != 4) return false;
+    for (var i = 0; i < 4; i++) {
+      for (var j = i + 1; j < 4; j++) {
+        if ((q[i].x - q[j].x).abs() < 1.0 && (q[i].y - q[j].y).abs() < 1.0) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   /// Pure-Dart convexity test: all 4 consecutive edge cross-products must
